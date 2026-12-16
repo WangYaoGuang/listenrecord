@@ -2,7 +2,7 @@
 
 > 边听，边记。让每一段声音，都留下可以行动的答案。
 
-本地优先的听记工具：实时转写、说话人标记、AI 分段小结、会议纪要、待办清单、知识库问答、思维导图，默认无需后端。现同时提供 **Web 版** 与 **Tauri 2 桌面版**；桌面版已接入 **whisper-rs 本地离线转写**，录音结束后自动输出纯本机终稿。
+本地优先的听记工具：实时转写、说话人标记、AI 分段小结、会议纪要、待办清单、任务中心、日程月历、精选听记、速记/文本导入、知识库问答、思维导图，默认无需后端。现同时提供 **Web 版** 与 **Tauri 2 桌面版**；桌面版已接入 **whisper-rs 本地离线转写**，录音结束后自动输出纯本机终稿。
 
 ## 一、快速开始
 
@@ -102,12 +102,12 @@ sudo apt install -y pulseaudio-utils   # 提供 pactl / parec
 | 文件导出 | ✅ | 系统保存对话框 + Rust 写文件，Markdown / JSON |
 | 数据迁移 | ✅ | 首次启动弹窗确认 + 先备份 JSON，确认后写入 `records.json` / `settings.json`；可退回兼容模式 |
 | 本地文件双写 | ✅ | 迁移后 localStorage 作即时缓存，文件为主存储 |
-| 系统声音采集 | ⚠️ 条件可用 | Linux 检测到 PulseAudio/PipeWire `*.monitor` 源才启用（parec/ffmpeg 录 WAV）；否则明确降级仅麦克风，不虚构全平台能力 |
-| Web Speech 转写 | ⚠️ 平台受限 | Chrome 支持最好但可能上云；Linux WebKitGTK 支持差时自动进入演示模式并明示 |
-| 离线 whisper-rs 本地模型 | ✅ 已接入 | 设置页一键下载/手动指定 `.bin`；录音结束整段转写覆盖终稿；仅 Linux 验证 |
+| 系统声音采集 | ⚠️ 条件可用 | Linux 检测到 PulseAudio/PipeWire `*.monitor` 源才启用（parec/ffmpeg 录 WAV）；结束后与麦克风转写结果按时间合并，暂停时同步暂停采集进程；无源时明确降级仅麦克风 |
+| Web Speech 转写 | ⚠️ 平台受限 | Chrome 支持最好但可能上云；预览不可用时不会伪造文字，有真实麦克风时保留录音并走本地转写；无麦克风才进入演示模式 |
+| 离线 whisper-rs 本地模型 | ✅ 已接入 | 设置页一键下载/手动指定 `.bin`；录音结束整段转写覆盖终稿（麦克风 + 系统声音），不依赖 MediaRecorder；仅 Linux 验证 |
 | 自动更新 | 🚧 未启用 | 依赖已预留、设置页有入口；不启用、不联网检查（需签名密钥与更新服务器） |
 
-## 四、IPC 命令（既有 9 个 + whisper 7 个）
+## 四、IPC 命令（既有 9 个 + 系统声音暂停/继续 2 个 + whisper 7 个）
 
 所有命令统一 `Result<T, AppError>`，前端 `src/lib/ipc.ts` 的 `call<T>()` 统一转中文提示；浏览器环境静默降级。
 
@@ -117,10 +117,12 @@ sudo apt install -y pulseaudio-utils   # 提供 pactl / parec
 | 2 | `get_app_data_dir` | — | `String` | 数据目录展示 / 文件适配器 |
 | 3 | `write_text_file` | `path`, `content` | `void` | 备份 / 双写 / 导出 |
 | 4 | `read_text_file` | `path` | `String` | 从文件恢复记录与设置 |
-| 5 | `export_recording` | `record`, `targetPath`, `format` | `String` | 导出单条纪要（Markdown/JSON） |
+| 5 | `export_recording` | `record`, `targetPath`, `format`, `markdown?` | `String` | 导出单条纪要（Markdown/JSON）；Markdown 可传前端预渲染文本保证格式一致 |
 | 6 | `list_audio_devices` | — | `AudioDevice[]` | 探测 monitor/loopback 源 |
 | 7 | `start_system_audio_capture` | `deviceId` | `void` | 开始原生系统声音采集 |
 | 8 | `stop_system_audio_capture` | — | `String` | 停止并返回 WAV 路径 |
+| 8a | `pause_system_audio_capture` | — | `void` | 暂停原生系统声音采集（Linux SIGSTOP） |
+| 8b | `resume_system_audio_capture` | — | `void` | 继续原生系统声音采集（Linux SIGCONT） |
 | 9 | `migrate_from_localstorage` | `payload` | `void` | 一次性数据迁移（UTF-8 + 2 空格缩进） |
 
 路径安全：用户可写路径经 Rust 前缀校验，仅允许应用数据目录或用户主目录；文件路径来自系统对话框。
@@ -132,9 +134,9 @@ sudo apt install -y pulseaudio-utils   # 提供 pactl / parec
 | `whisper_get_status` | — | `WhisperModelStatus` | `unloaded/loading/ready/busy/error`，`try_lock` 零等待 |
 | `whisper_load_model` | `path: string \| null` | `WhisperModelInfo` | `null` = `<data_dir>/models/ggml-base.bin`；同路径复用上下文；`spawn_blocking` |
 | `whisper_unload_model` | — | `void` | 释放约 200–400 MB 内存 |
-| `whisper_download_model` | `model: "tiny" \| "base"` | `WhisperModelInfo` | curl 子进程下载 + `whisper://download-progress` 事件；失败提示 hf-mirror/手动路径 |
+| `whisper_download_model` | `model: "tiny" \| "base" \| "small-q8_0" \| "small-q5_1"` | `WhisperModelInfo` | curl 子进程下载 + `whisper://download-progress` 事件；失败提示 hf-mirror/手动路径 |
 | `whisper_transcribe_wav` | `wav: string`(base64), `language`, `persist` | `WhisperTranscription` | 接收前端 PCM 旁路编码的 16 kHz/mono/s16 WAV |
-| `whisper_transcribe_file` | `path`, `language` | `WhisperTranscription` | 转写磁盘 WAV（样例/系统声音） |
+| `whisper_transcribe_file` | `path`, `language`, `outputSimplified?`, `removeAfter?` | `WhisperTranscription` | 转写磁盘 WAV（样例/系统声音）；系统声音转写成功后自动清理临时 WAV |
 | `whisper_transcribe_pcm16` | `pcm: string`(base64), `sampleRate`, `language` | `WhisperTranscription` | 内存 PCM16 直传（little-endian s16，P1 能力已实现） |
 
 > 注：项目锁定的 Tauri 2.9.5 尚未提供 `tauri::ipc::ByteArray`，WAV / PCM 入参改走 **base64 字符串**：`ipc.ts::bytesToBase64()` 按 0x8000 分块用 `btoa` 编码，Rust 侧 `base64::STANDARD` 解码。实测 10 s WAV 序列化字符数从 1,142,501（number 数组，13 ms）降到 426,668（base64，1 ms），**2.68× 更小、约 13× 更快**；这是长音频分段能真正可用的前提。
@@ -142,6 +144,7 @@ sudo apt install -y pulseaudio-utils   # 提供 pactl / parec
 ### 4.2 模型下载、切换与实测速度
 
 - **默认模型**：`base`（`ggml-base.bin`，147,951,465 B ≈ 141 MiB）。设置页 →「本地离线转写」→ 选 `base` →「下载并加载」。下载源 `huggingface.co/ggerganov/whisper.cpp`，失败自动尝试 `hf-mirror.com`。
+- **下载进度行为**：`whisper://download-progress` 事件每 300 ms 推送一次。总大小只取 HEAD 重定向链**最终 2xx 响应**的 `Content-Length`（HF 的 302 响应附带约 1 KB 的 `Content-Length`，绝不能用作模型大小）；最终响应为 chunked 或请求失败时回退内置期望大小。已下载字节与百分比分别夹在 `[0,total]` / `[0,100]`，不会回跳或瞬间到 100%。模型文件已存在时补发一次 100% 事件；成功（含快速复用）后进度条保留 1.5 秒再消失，失败立即清除；旧模型的迟到事件不会串台。
 - **手动指定**：已自行下载 `.bin` 时，用「选择本地 .bin」直接加载任意路径（这也永远是网络失败时的兜底方案）。模型不随安装包分发。
 - **切换模型**：重复上述下载/选择步骤即可；同路径重复加载复用上下文；「卸载模型」即时释放内存。
 - **tiny**：74 MiB，仅用于冒烟测试，中文效果很差。
@@ -152,7 +155,7 @@ sudo apt install -y pulseaudio-utils   # 提供 pactl / parec
   - **量化不必然加速**：本机实测 q8_0 2.88 s ≈ 完整 small 2.62–2.91 s，q5_1 3.29 s 反而更慢；收益是**体积 -46% / -61% 与内存更低**。线程数 4 已最优（2/3/4/5 → 4.43/3.51/2.75/2.81 s），不做虚假提速宣传。`ggml-small-q5_0.bin` 官方仓库 404、不存在。
 - **中文输出默认转简体**：base 模型在 `zh` 下原始输出常为繁体（如「今天下午三點開會」）。转写内核使用内置 OpenCC `TSCharacters.txt`（4148 条单字映射，Apache-2.0，`include_str!` 内嵌，零新增依赖）做确定性转换。三个转写入口（WAV / 文件 / PCM16）全部覆盖，Web Speech 实时预览不受影响。设置页「本地终稿输出简体」开关默认开启；关闭后保留模型原始输出用于对照。
 - **为何不用 `initial_prompt` 引导简体**：架构方案原建议 prompt + 映射组合，但本轮长音频实测发现 prompt 会让 whisper 回显提示并抑制真实音频——同一段 30 s 分片，带 prompt 只出 1 段（0–4 s），不带 prompt 出 8 段且覆盖整片；5 分钟样例带 prompt 只识别 14/30 句并出现 26 s 空洞，去掉后 105 段、零 >2 s 空洞。故生产路径仅保留确定性的映射表，简体效果不变而内容完整性显著更好（这是对架构方案的实测修正）。
-- **诚实边界**：映射表只做**字形**转换，不改语义。ASR 同音错字（如「会议记要」应为「会议纪要」）不会被修正；专名、数字、方言仍可能出错，需人工校对。提示词是概率引导，不承诺 100% 简体，映射表保证常见字形覆盖；一字多义字（如 乾/幹）取首选映射。
+- **诚实边界**：映射表只做**字形**转换，不改语义。ASR 同音错字（如「会议记要」应为「会议纪要」）不会被修正；专名、数字、方言仍可能出错，需人工校对。映射表保证常见字形覆盖，但不承诺覆盖所有生僻字；一字多义字（如 乾/幹）取首选映射。
 - **CPU 转写速度实测**（本机 5 核 / 4 线程 / whisper.cpp 1.8.3 / 无 GPU）：
 
   | 模型 | 测试音频 | 耗时 | 实时倍率 |
@@ -184,9 +187,10 @@ sudo apt install -y pulseaudio-utils   # 提供 pactl / parec
 - **Web Speech 边界**：Chrome 下实时预览可能把音频上传至其服务；Linux WebKitGTK 支持不稳定。设置页可关闭实时预览；关闭后录音中只保留波形，终稿仍由本地模型生成。
 - **本地 whisper 边界**：终稿由 whisper.cpp 在本机 CPU 上整段转写，模型加载后完全离线，音频不上传。模型文件需用户主动下载或手动指定，应用不随包内置、不在后台自动下载。
 - **演示模式**：无麦克风时仅播放内置示例语句，不调用 whisper，不会伪装成离线转写结果。
+- **预览失败不伪造**：有真实麦克风但 Web Speech 不可用/报错时，不写入演示句，界面明示等待本地终稿；仅无麦克风才进入演示模式。
 - **非流式 / 无说话人分离**：本地模型只在录音结束后整段输出；whisper 片段不等于说话人分离，全部标记为当前说话人，UI 明示需手动修正；真实麦克风录音不再随机切换说话人。
 - **自定义模型配置**：当前仅用于「测试连接」探测，尚未接入纪要生成；纪要、待办与思维导图始终由本机规则引擎生成，不发送文字到外部。
-- 系统声音采集仅在本机调用 `pactl`/`parec`（或 `ffmpeg`），音频写到本机 WAV，不经过网络。
+- 系统声音采集仅在本机调用 `pactl`/`parec`（或 `ffmpeg`），音频写到本机 WAV，不经过网络；开启本地模型时系统声音 WAV 与麦克风一起转写，带「系统声音」说话人标签。
 - 自定义模型当前仅用于「测试连接」探测，不发送会议内容；密钥以明文保存在本机，请勿在公共设备填写。
 - 自动更新本期不启用，应用不会联网检查更新。
 
@@ -194,11 +198,15 @@ sudo apt install -y pulseaudio-utils   # 提供 pactl / parec
 
 | 模块 | 说明 |
 | --- | --- |
-| 工作台 Dashboard | Hero 区、核心功能卡片、数据概览、最近听记 |
+| 工作台 Dashboard | Hero 区、速记入口、核心功能卡片、数据概览、精选听记（最多 8 条）、最近听记 |
 | 听记工作台 | 开始/暂停/继续/结束录音，计时，实时波形，逐句转写（时间戳 + 说话人），AI 分段小结实时追加，待办预览 |
-| 纪要详情 | AI 会议纪要、可勾选待办、完整转写搜索、可折叠思维导图、一键复制 / 导出 Markdown、删除 |
-| 知识库问答 | 输入问题，从历史转写中按关键词与二元分词加权检索，返回相关原话与时间戳 |
-| 历史记录 | 搜索、实时/演示筛选、删除、查看详情 |
+| 速记 / 文本导入 | 参考听记 v1.5 的速记与上传文件入口：粘贴文本或导入 .txt/.md，本机生成片段、纪要、待办与思维导图（source=note） |
+| 精选听记 | 纪要详情「设为精选」，首页固定展示，最多 8 条（保存在 settings.favoriteIds） |
+| 任务 | 汇总所有听记待办 + 个人任务；全部/今天/即将到来/已完成筛选、搜索、新建（标题/描述/截止时间/优先级）、从听记待办直达详情；从文本推断「今天/明天/下周X/月底」等截止日 |
+| 日程 | 月历聚合听记、任务与总结，支持上/下月与回到今天，展示当日听记与到期任务；统计本周/今日听记时长、待完成任务、纪要数量 |
+| 纪要详情 | AI 会议纪要、可勾选待办、完整转写搜索、可折叠思维导图、一键复制 / 导出 Markdown、设为精选、删除 |
+| 知识库问答 | 输入问题，从历史转写中按关键词与二元分词加权检索，返回相关原话与时间戳；本地规则检索，不登录不上传 |
+| 历史记录 | 搜索、实时/演示/速记筛选、删除、查看详情 |
 | 设置 | 主题、自定义模型、桌面能力（存储/自启/音频源/备份/迁移）、隐私说明、数据重置 |
 
 内置 4 场完整演示会议，无麦克风权限也能完整体验所有页面。
