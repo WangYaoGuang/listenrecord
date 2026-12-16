@@ -1,0 +1,4 @@
+# bindgen 需要 libclang；本机只有 libclang.so.1（无 libclang.so），显式指向 LLVM 18 目录。
+# force=false 保证外部已正确设置 LIBCLANG_PATH 时不被覆盖。
+[env]
+LIBCLANG_PATH = { value = "/usr/lib/llvm-18/lib", force = false }
