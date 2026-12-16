@@ -1,0 +1,92 @@
+%% 听记 ListenRecord · whisper-rs 本地离线转写增量类图
+%% 来源：docs/system_design.md Part C §C4 / §C9
+classDiagram
+    class AppState {
+        +PathBuf data_dir
+        +Mutex audio_capture
+        +Mutex whisper
+        +AtomicBool whisper_loading
+        +new(data_dir) AppState
+    }
+    class WhisperRuntime {
+        +WhisperContext context
+        +String model_path
+        +String model_name
+    }
+    class WhisperModelStatus {
+        +String state
+        +String model_path
+        +String model_name
+        +String whisper_cpp_version
+        +String message
+    }
+    class WhisperTranscription {
+        +String text
+        +Vec~WhisperSegmentPayload~ segments
+        +String language
+        +u64 duration_ms
+        +String model
+    }
+    class WhisperSegmentPayload {
+        +u64 start_ms
+        +u64 end_ms
+        +String text
+    }
+    class WhisperCommands {
+        +whisper_get_status() WhisperModelStatus
+        +whisper_load_model(path) WhisperModelInfo
+        +whisper_unload_model() void
+        +whisper_download_model(model) WhisperModelInfo
+        +whisper_transcribe_wav(wav, language) WhisperTranscription
+        +whisper_transcribe_file(path, language) WhisperTranscription
+    }
+    class WhisperRuntimeService {
+        +ensure_loaded(app, path) AppResult
+        +unload(app) void
+        +transcribe(app, samples, language) WhisperTranscription
+        +default_model_path(app) PathBuf
+    }
+    class WhisperAudioUtil {
+        +wav_bytes_to_mono_f32(bytes) Vec~f32~
+        +resample_linear(input, from, to) Vec~f32~
+    }
+    class ModelDownloader {
+        +download(app, model) WhisperModelInfo
+        +emit_progress(app, downloaded, total) void
+        +MODEL_TABLE
+    }
+    class RecorderEngine {
+        -Float32Array[] pcm_chunks
+        +start(onLevel, includeSystem) RecorderStartResult
+        +stop() string
+        +getWavBytes() Uint8Array
+        +pcmToWav(chunks, srcRate) Uint8Array
+    }
+    class DesktopBridge {
+        +call(cmd, args) Promise
+        +whisperStatus() Promise
+        +whisperLoad(path) Promise
+        +whisperTranscribeWav(wav, lang) Promise
+    }
+    class Recorder {
+        +handleStop() void
+        +applyWhisperResult(result) void
+    }
+    class Settings {
+        +modelStatus
+        +handleDownload() void
+        +handleLoadModel() void
+        +handleTestTranscribe() void
+    }
+
+    AppState "1" *-- "0..1" WhisperRuntime : Mutex 持有
+    WhisperCommands --> WhisperRuntimeService : 调用(spawn_blocking)
+    WhisperCommands --> ModelDownloader : 下载
+    WhisperCommands --> WhisperAudioUtil : 解码 WAV
+    WhisperRuntimeService --> WhisperRuntime : 加锁读写
+    WhisperRuntimeService --> WhisperTranscription : 产出
+    WhisperTranscription "1" *-- "n" WhisperSegmentPayload : 包含
+    Recorder --> RecorderEngine : PCM 旁路
+    Recorder --> DesktopBridge : 转写请求
+    Settings --> DesktopBridge : 模型管理
+    DesktopBridge --> WhisperCommands : Tauri invoke

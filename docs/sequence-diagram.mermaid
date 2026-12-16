@@ -1,0 +1,75 @@
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant UI as Recorder 组件
+    participant RE as RecorderEngine (src/lib/audio.ts)
+    participant SR as SpeechRecognition (Web Speech)
+    participant DB as DesktopBridge (src/lib/ipc.ts)
+    participant CMD as Rust Commands (src-tauri)
+    participant SS as StorageService
+    participant FS as 本地文件系统
+    participant DLG as tauri-plugin-dialog
+
+    Note over UI,CMD: ① 开始录音（桌面端优先尝试原生系统音频；失败降级仅麦克风）
+    U->>UI: 点击「开始听记」
+    UI->>DB: isDesktop() / list_audio_devices()
+    DB->>CMD: invoke("list_audio_devices")
+    CMD-->>DB: AudioDevice[] (含 monitor 源)
+    alt 桌面端且存在系统音频设备
+        UI->>DB: invoke("start_system_audio_capture", {deviceId})
+        DB->>CMD: start_system_audio_capture
+        CMD-->>DB: ok（系统音频混流由 Rust 侧录制）
+    else 无设备 / 非桌面 / 被拒绝
+        Note over UI: 仅麦克风（保留现有 getDisplayMedia 逻辑作为跨平台兜底）<br/>并在界面提示「系统声音不可用」
+    end
+    UI->>RE: start(onLevel, includeSystemAudio)
+    RE-->>UI: {microphone:true, audioUrl:null}
+    UI->>SR: start()（continuous + interimResults）
+    SR-->>UI: onresult 逐句返回
+
+    Note over UI,CMD: ② 实时转写 + 本地规则生成（离线可用部分）
+    loop 每句转写 / 每 6~9 秒
+        SR-->>UI: onresult(final) → addSegment()
+        UI->>UI: generateSummary() / generateTodos()（nlp.ts 本地规则）
+        RE-->>UI: onLevel → 波形刷新
+    end
+    Note over SR: Linux WebKitGTK 可能不支持 Web Speech →<br/>降级演示模式（诚实提示，非静默失败）
+
+    Note over UI,CMD: ③ 结束并保存（继承现有 onFinish 数据流）
+    U->>UI: 点击「结束并生成纪要」
+    UI->>SR: stop()
+    UI->>RE: stop()
+    RE-->>UI: audioUrl（内存 Blob，可回放）
+    UI->>UI: 组装 Recording（summary/todos/mindmap）
+    UI->>UI: onFinish(record) → App.setRecords()
+    App->>SS: 经 StorageAdapter.saveRecords()
+    alt 桌面端 FileStorageAdapter
+        SS->>DB: invoke("write_text_file") / records.json
+        DB->>CMD: write_text_file / 内部存储服务
+        CMD->>FS: 写入 %APPDATA%/listenrecord/records.json
+        FS-->>CMD: ok
+    else Web / 兼容模式
+        SS->>FS: localStorage.setItem("listenrecord.records.v1")
+    end
+    CMD-->>App: 保存完成（toast）
+
+    Note over UI,CMD: ④ 导出纪要到用户指定目录（文件对话框）
+    U->>UI: 详情页点击「导出 Markdown」
+    UI->>DB: exportRecordingMarkdown(record) → 生成 md 文本
+    DB->>DLG: plugin-dialog.save({defaultPath, filters})
+    DLG-->>U: 系统保存对话框
+    U-->>DLG: 选择目标目录与文件名
+    DLG-->>DB: 目标路径
+    DB->>CMD: invoke("write_text_file", {path, content})
+    CMD->>CMD: 校验路径在 dialog scope 内
+    CMD->>FS: 写入用户指定路径
+    FS-->>CMD: ok
+    CMD-->>DB: ok
+    DB-->>UI: 成功
+    UI-->>U: toast「已导出到 …/xxx.md」
+
+    Note over U,CMD: ⑤ 窗口生命周期（单实例 / 托盘 / 自启）
+    U->>CMD: 再次双击应用图标（第二实例）
+    CMD->>CMD: single-instance 插件拦截 → focus 主窗口
+    U->>CMD: 点击托盘图标
+    CMD->>CMD: TrayManager.on_tray_event → 显示/隐藏窗口

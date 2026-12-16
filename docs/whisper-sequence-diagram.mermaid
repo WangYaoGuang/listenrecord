@@ -1,0 +1,63 @@
+%% 听记 ListenRecord · whisper-rs 本地离线转写增量时序图
+%% 来源：docs/system_design.md Part C §C5
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant UI as Settings / Recorder (React)
+    participant AE as RecorderEngine (audio.ts)
+    participant DB as DesktopBridge (ipc.ts)
+    participant CMD as Rust whisper 命令
+    participant RT as WhisperRuntime (Mutex)
+    participant WH as whisper-rs (CPU)
+    participant FS as 本地文件系统
+
+    Note over UI,CMD: ⓪ 准备：下载并加载本地模型（设置页，一次性）
+    U->>UI: 选择 base（141 MiB）并点击「下载模型」
+    UI->>DB: whisper_download_model({model:'base'})
+    DB->>CMD: invoke
+    CMD->>FS: curl -L 下载到 models/ggml-base.bin.part
+    loop 每 300ms
+        CMD-->>UI: emit whisper://download-progress {downloaded,total,percent}
+    end
+    CMD->>FS: rename(.part → ggml-base.bin)
+    CMD-->>UI: WhisperModelInfo
+    UI->>DB: whisper_load_model({path:null})
+    DB->>CMD: invoke
+    CMD->>CMD: spawn_blocking → WhisperContext::new_with_params
+    CMD->>RT: 写入 Mutex<Option<WhisperRuntime>>
+    CMD-->>UI: state = ready
+
+    Note over UI,WH: ① 录音中：现有链路不变（Web Speech 仅作实时预览）
+    U->>UI: 点击「开始听记」
+    UI->>AE: start(onLevel) —— 既有 MediaRecorder + AnalyserNode
+    AE->>AE: 旁路 ScriptProcessorNode 采集 PCM Float32
+    AE-->>UI: 实时波形 / Web Speech 预览片段（标注「预览」）
+
+    Note over UI,FS: ② 录音结束 → 生成 16kHz 单声道 WAV
+    U->>UI: 点击「结束并生成纪要」
+    UI->>AE: stop()
+    AE->>AE: 盒式降采样 48k→16k + f32→s16 + 44B WAV 头
+    AE-->>UI: getWavBytes() → Uint8Array
+
+    Note over UI,WH: ③ 本地转写（spawn_blocking，UI 显示进度）
+    UI->>DB: whisper_transcribe_wav({wav, language:'zh', persist:true})
+    DB->>CMD: invoke (ByteArray)
+    CMD->>CMD: spawn_blocking
+    CMD->>CMD: hound 读 WAV → 声道平均 → 16k f32
+    CMD->>RT: lock() 取出 WhisperContext（串行推理）
+    CMD->>WH: create_state() + full(params: n_threads=4, lang=zh, translate=false)
+    WH-->>CMD: segments (start/end 为百分秒)
+    CMD->>CMD: ×10 → startMs/endMs，拼 text
+    CMD-->>UI: WhisperTranscription {text, segments, model:'base'}
+
+    Note over UI,FS: ④ 回填终稿 → 复用既有 nlp.ts → 落盘
+    UI->>UI: segments 映射为 TranscriptSegment[]（覆盖预览）
+    UI->>UI: generateSummary() / generateTodos() / buildMindMap()
+    UI-->>U: Toast「本地转写完成（base，N 段）」
+    UI->>DB: onFinish(record) → 既有 write_text_file / records.json
+    DB->>FS: 写入应用数据目录
+    FS-->>UI: ok
+
+    Note over CMD,WH: 失败分支：模型未就绪 / 解码失败
+    CMD-->>UI: {kind:'whisper', message:'…'}
+    UI->>UI: 保留预览文本 + 明确 toast「本地转写未执行」

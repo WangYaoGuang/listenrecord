@@ -1,0 +1,194 @@
+classDiagram
+    direction LR
+
+    %% ===================== 数据模型（沿用 src/types.ts，仅扩展 DesktopSettings）=====================
+    class Recording {
+        +string id
+        +string title
+        +string createdAt
+        +number duration
+        +string source
+        +List~TranscriptSegment~ segments
+        +List~string~ summary
+        +List~TodoItem~ todos
+        +MindMapNode mindmap
+        +List~string~ tags
+    }
+    class TranscriptSegment {
+        +string id
+        +string speaker
+        +string text
+        +number offset
+        +string time
+    }
+    class TodoItem {
+        +string id
+        +string text
+        +boolean done
+        +string assignee
+    }
+    class MindMapNode {
+        +string id
+        +string label
+        +List~MindMapNode~ children
+    }
+    class AppSettings {
+        +string theme
+        +ModelConfig model
+        +string language
+        +DesktopSettings desktop
+    }
+    class DesktopSettings {
+        +string dataDir
+        +boolean autostart
+        +string audioSource
+        +boolean minimizeToTray
+    }
+    class SearchHit {
+        +string recordId
+        +string recordTitle
+        +string createdAt
+        +TranscriptSegment segment
+        +number score
+        +List~string~ keywords
+    }
+
+    %% ===================== 前端：存储抽象（新增 StorageAdapter，最大复用现有 storage.ts）=====================
+    class StorageAdapter {
+        <<interface>>
+        +loadRecords() Recording[]
+        +saveRecords(records Recording[]) void
+        +loadSettings() AppSettings
+        +saveSettings(settings AppSettings) void
+    }
+    class LocalStorageAdapter {
+        +loadRecords() Recording[]
+        +saveRecords(records Recording[]) void
+        +loadSettings() AppSettings
+        +saveSettings(settings AppSettings) void
+    }
+    class FileStorageAdapter {
+        -string dataDir
+        +loadRecords() Recording[]
+        +saveRecords(records Recording[]) void
+        +loadSettings() AppSettings
+        +saveSettings(settings AppSettings) void
+        +migrateFromLocalStorage() void
+    }
+    class DesktopBridge {
+        <<module src/lib/ipc.ts>>
+        +isDesktop() boolean
+        +call~T~(cmd string, args object) Promise~T~
+        +pickSavePath(defaultName string) Promise~string~
+        +writeTextFile(path string, content string) Promise~void~
+        +exportRecordingMarkdown(record Recording) Promise~string~
+    }
+    class RecorderEngine {
+        -MediaStream stream
+        -MediaRecorder recorder
+        -AnalyserNode analyser
+        +start(onLevel Function, includeSystemAudio boolean) Promise~RecorderStartResult~
+        +pause() void
+        +resume() void
+        +stop() Promise~string~
+        +cleanup() void
+    }
+
+    %% ===================== 前端：React 组件（保持现有 UI，仅注入桌面能力）=====================
+    class App {
+        -Recording[] records
+        -AppSettings settings
+        -ViewName view
+        +useEffect_init() void
+        +handleFinish(record Recording) void
+        +navigate(next ViewName) void
+    }
+    class Recorder {
+        +handleStart() void
+        +handleStop() void
+        +handlePause() void
+        +handleResume() void
+    }
+    class Settings {
+        +onUpdateSettings(settings AppSettings) void
+        +onChangeDataDir() void
+        +onToggleAutostart() void
+    }
+    class RecordDetail {
+        +onExportMarkdown() void
+    }
+
+    %% ===================== Rust 后端：src-tauri/src =====================
+    class AppState {
+        +PathBuf data_dir
+        +bool cacheLoaded
+    }
+    class AppError {
+        <<enum>>
+        +Io(String)
+        +Dialog(String)
+        +Audio(String)
+        +Serialize(String)
+        +to_message() String
+    }
+    class StorageService {
+        +PathBuf root
+        +read_records() List~Recording~
+        +write_records(records List~Recording~) void
+        +read_settings() AppSettings
+        +write_settings(s AppSettings) void
+        +ensure_layout() void
+    }
+    class AudioCaptureService {
+        +list_devices() List~AudioDevice~
+        +start_system_capture(device_id string) void
+        +stop_system_capture() string
+    }
+    class AudioDevice {
+        +string id
+        +string name
+        +bool is_monitor
+    }
+    class Commands {
+        <<tauri::command>>
+        +app_version() string
+        +get_app_data_dir() string
+        +write_text_file(path string, content string) void
+        +read_text_file(path string) string
+        +export_recording(record Recording, targetPath string) string
+        +list_audio_devices() List~AudioDevice~
+        +start_system_audio_capture(deviceId string) void
+        +stop_system_audio_capture() string
+        +migrate_from_localstorage(payload string) void
+    }
+    class TrayManager {
+        +build_tray(app AppHandle) TrayIcon
+        +on_tray_event(event TrayIconEvent) void
+    }
+
+    %% ===================== 关系 =====================
+    Recording "1" *-- "0..*" TranscriptSegment : contains
+    Recording "1" *-- "0..*" TodoItem : contains
+    Recording "1" *-- "1" MindMapNode : contains
+    SearchHit "1" *-- "1" TranscriptSegment : references
+    AppSettings "1" *-- "1" DesktopSettings : contains
+
+    StorageAdapter <|.. LocalStorageAdapter : implements
+    StorageAdapter <|.. FileStorageAdapter : implements
+    FileStorageAdapter ..> DesktopBridge : uses IPC
+    DesktopBridge ..> Commands : invoke via IPC
+    App --> StorageAdapter : reads/writes through
+    App --> Recorder : renders
+    App --> Settings : renders
+    App --> RecordDetail : renders
+    Recorder --> RecorderEngine : owns
+    Recorder ..> DesktopBridge : optional system audio / save
+    RecordDetail ..> DesktopBridge : export markdown
+
+    Commands --> StorageService : delegates
+    Commands --> AudioCaptureService : delegates (P1)
+    Commands --> AppState : reads
+    Commands ..> AppError : returns
+    StorageService ..> AppError : returns
+    AudioCaptureService "1" o-- "0..*" AudioDevice : enumerates
+    TrayManager --> AppState : focus window on click

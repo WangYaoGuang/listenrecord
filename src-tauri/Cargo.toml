@@ -1,0 +1,39 @@
+[package]
+name = "listenrecord-app"
+version = "1.0.0"
+description = "听记 ListenRecord —— 本地优先的桌面听记工具"
+authors = ["ListenRecord Team"]
+edition = "2021"
+rust-version = "1.88.0"
+
+[lib]
+name = "listenrecord_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+# Tauri 2 的 tauri-build 独立发版，最新稳定线为 2.8.x；
+# tauri core 锁定 2.9.5（见下方），两者 2.x 兼容。
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "=2.9.5", features = ["tray-icon"] }
+# 锁定与 tauri 2.9.5 匹配的传递依赖：cargo 默认会解析到 2.12.x / wry 0.53.5，
+# 其 API 与 tauri-runtime-wry 2.9.3 不兼容（monitor_from_point 返回 Result、回调要求 Sync）。
+tauri-runtime = "=2.9.2"
+tauri-runtime-wry = "=2.9.3"
+tauri-utils = "=2.9.3"
+wry = "=0.53.4"
+# 插件版本与 package.json 中 @tauri-apps/plugin-* 严格对齐（tauri CLI 会校验）
+tauri-plugin-dialog = "=2.6.0"
+tauri-plugin-fs = "=2.4.5"
+tauri-plugin-autostart = "=2.5.1"
+tauri-plugin-single-instance = "2"
+# 自动更新仅预留依赖与入口，本期不注册插件、不启用（见 README）
+tauri-plugin-updater = "=2.9.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+# 本地离线转写（whisper.cpp CPU-only；不开任何 GPU feature）
+whisper-rs = { version = "=0.16.0", default-features = false }
+hound = "=3.5.1"            # WAV 读取/写入，供音频转换与试转写使用
+base64 = "=0.22"             # IPC 二进制入参 base64 编解码（替代 number 数组）

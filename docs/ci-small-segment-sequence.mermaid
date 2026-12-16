@@ -1,0 +1,44 @@
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant UI as Recorder / Settings
+    participant DB as DesktopBridge (ipc.ts)
+    participant CMD as Rust whisper 命令
+    participant SEG as Segmenter (segment.rs)
+    participant RT as transcribe_samples
+    participant WH as whisper-rs 1.8.3 CPU
+
+    Note over UI,CMD: ⓪ 下载并加载 small-q8_0（设置页，一次性）
+    U->>UI: 选择 small-q8_0（252 MiB）
+    UI->>DB: whisperDownload('small-q8_0')
+    DB->>CMD: whisper_download_model
+    CMD->>CMD: curl -L HEAD 264464607 → .part → rename
+    CMD-->>UI: emit download-progress → WhisperModelInfo
+    UI->>DB: whisperLoad(path)
+    CMD-->>UI: state=ready
+
+    Note over UI,WH: ① 录音结束：生成 16kHz WAV 并 base64 编码
+    U->>UI: 结束听记
+    UI->>DB: bytesToBase64(wav)（分块 0x8000）
+    DB->>CMD: whisper_transcribe_wav(wav_b64, 'zh', simplify)
+
+    Note over CMD,WH: ② 分段推理（spawn_blocking，UI 不冻结）
+    CMD->>CMD: base64 decode → Vec<u8> → f32 samples
+    CMD->>SEG: plan_chunks(len=1039104, 16000)
+    SEG-->>CMD: 3 个 ChunkPlan
+    loop 每块 i = 0..2
+        CMD->>RT: transcribe_chunk(samples[a..b], prompt_i)
+        RT->>WH: create_state + full(n_threads=4, lang=zh)
+        WH-->>RT: 本地片段（百分秒）
+        RT->>RT: ×10 → ms + to_simplified
+        CMD-->>UI: emit transcribe-progress {chunk:i+1,total:3}
+    end
+
+    Note over SEG,UI: ③ 合并：全局时间映射 + 重叠去重 + 单调化
+    CMD->>SEG: merge_segments(chunks, overlap_ms=2000)
+    SEG-->>CMD: 18 段全局片段（start_ms 单调递增）
+    CMD-->>UI: WhisperTranscription {chunkCount:3, segmented:true}
+
+    Note over UI,U: ④ 回填终稿
+    UI->>UI: segments → TranscriptSegment[] → nlp.ts 生成纪要
+    UI-->>U: Toast「本地转写完成（small-q8_0，18 段 / 3 块）」

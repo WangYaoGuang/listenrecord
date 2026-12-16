@@ -1,0 +1,72 @@
+classDiagram
+    direction LR
+    class ModelSpec {
+        +str name
+        +str file_name
+        +str url
+        +str mirror_url
+        +u64 expected_size
+        +bool downloadable
+    }
+    class ModelTable {
+        +MODEL_TABLE: List~ModelSpec~
+        +resolve_model(name) ModelSpec
+        +infer_model_name(path) str
+        +download(app, name) WhisperModelInfo
+    }
+    class ChunkPlan {
+        +usize start_sample
+        +usize end_sample
+    }
+    class Segmenter {
+        +f32 WINDOW_S = 30.0
+        +f32 OVERLAP_S = 2.0
+        +f32 MIN_SPLIT_S = 60.0
+        +plan_chunks(len, rate) List~ChunkPlan~
+        +merge_segments(chunks, overlap_ms) List~WhisperSegmentPayload~
+        +is_near_duplicate(cur, prev) bool
+    }
+    class TranscribeRuntime {
+        +transcribe_samples(ctx, samples, lang, model, simplify, on_progress) WhisperTranscription
+        -transcribe_chunk(ctx, samples, prompt) List~WhisperSegmentPayload~
+    }
+    class WhisperSegmentPayload {
+        +u64 start_ms
+        +u64 end_ms
+        +str text
+    }
+    class WhisperTranscription {
+        +str text
+        +List~WhisperSegmentPayload~ segments
+        +str language
+        +u64 duration_ms
+        +str model
+        +bool simplified
+        +u32 chunk_count
+        +bool segmented
+    }
+    class Base64Wire {
+        +decode(s) Vec~u8~
+        +decode_pcm16(s) Vec~i16~
+    }
+    class WhisperCommands {
+        +whisper_transcribe_wav(wav_b64, lang, persist, simplify) WhisperTranscription
+        +whisper_transcribe_file(path, lang, simplify) WhisperTranscription
+        +whisper_transcribe_pcm16(pcm_b64, rate, lang, simplify) WhisperTranscription
+        +whisper_download_model(model) WhisperModelInfo
+        +emit_transcribe_progress(chunk, total) void
+    }
+    class DesktopBridge {
+        +bytesToBase64(u8arr) str
+        +whisperTranscribeWav(wav, lang) Promise
+        +onTranscribeProgress(cb) unlisten
+    }
+    ModelTable "1" *-- "n" ModelSpec
+    WhisperCommands --> ModelTable : 下载
+    WhisperCommands --> Base64Wire : 解码入参
+    WhisperCommands --> TranscribeRuntime : spawn_blocking 调用
+    TranscribeRuntime --> Segmenter : 分段/合并
+    Segmenter "1" *-- "n" ChunkPlan
+    TranscribeRuntime ..> WhisperTranscription : 产出
+    WhisperTranscription "1" *-- "n" WhisperSegmentPayload
+    DesktopBridge ..> WhisperCommands : Tauri invoke(base64)

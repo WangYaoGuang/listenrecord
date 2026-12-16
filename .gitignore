@@ -1,0 +1,22 @@
+# Node / 前端
+node_modules/
+dist/
+*.tsbuildinfo
+.vite/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# 模型二进制：绝不入库（模型由用户运行时下载）
+src-tauri/models/*.bin
+src-tauri/models/*.part
+src-tauri/audio/
+src-tauri/audio/*
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+*.log
+.idea/
+.vscode/
