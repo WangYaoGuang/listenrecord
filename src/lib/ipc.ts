@@ -23,6 +23,7 @@ import type {
   WhisperModelStatus,
   WhisperTranscription,
 } from '../types';
+import { toMarkdown } from './nlp';
 
 type Notify = (message: string) => void;
 
@@ -122,12 +123,13 @@ export async function exportRecordingMarkdown(
   onError?: Notify,
 ): Promise<string | null> {
   if (!isDesktop()) return null;
-  const safeName = record.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 40);
+  const safeName = record.title.replace(/[\\/:*?"<>|\r\n]/g, '_').trim().slice(0, 40) || '未命名';
   const path = await pickSavePath(`听记-${safeName}.md`, 'md');
   if (!path) return null;
   return callSafe<string>(
     'export_recording',
-    { record, targetPath: path, format: 'md' },
+    // 传前端渲染好的 Markdown，保证桌面导出与复制/Web 下载内容一致（本地化时间等）。
+    { record, targetPath: path, format: 'md', markdown: toMarkdown(record) },
     onError,
   );
 }
@@ -196,7 +198,7 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-/** 桌面能力便捷封装：9 个既有命令 + 7 个 whisper 命令 + 自启插件。 */
+/** 桌面能力便捷封装：既有命令 + 系统声音暂停/继续 + 7 个 whisper 命令 + 自启插件。 */
 export const desktop = {
   /** 命令 1 */
   version: (onError?: Notify) => callSafe<string>('app_version', {}, onError),
@@ -214,6 +216,12 @@ export const desktop = {
   /** 命令 8 */
   stopSystemAudioCapture: (onError?: Notify) =>
     callSafe<string>('stop_system_audio_capture', {}, onError),
+  /** 暂停系统声音采集（仅 Linux 原生采集有实际进程） */
+  pauseSystemAudioCapture: (onError?: Notify): Promise<boolean> =>
+    callVoidSafe('pause_system_audio_capture', {}, onError),
+  /** 继续系统声音采集 */
+  resumeSystemAudioCapture: (onError?: Notify): Promise<boolean> =>
+    callVoidSafe('resume_system_audio_capture', {}, onError),
   /** 命令 9 */
   migrateFromLocalStorage: (payload: string, onError?: Notify): Promise<boolean> =>
     callVoidSafe('migrate_from_localstorage', { payload }, onError),
@@ -253,10 +261,11 @@ export const desktop = {
     language: string,
     onError?: Notify,
     outputSimplified = true,
+    removeAfter = false,
   ): Promise<WhisperTranscription | null> =>
     callSafe<WhisperTranscription>(
       'whisper_transcribe_file',
-      { path, language, outputSimplified },
+      { path, language, outputSimplified, removeAfter },
       onError,
     ),
   /** 内存 PCM16 直传（P1 能力，已实现） */

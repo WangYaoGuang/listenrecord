@@ -37,13 +37,33 @@ export interface Recording {
   createdAt: string;
   /** 时长（秒） */
   duration: number;
-  source: 'live' | 'demo' | 'file';
+  source: 'live' | 'demo' | 'file' | 'note';
   segments: TranscriptSegment[];
   /** AI 分段小结（要点数组） */
   summary: string[];
   todos: TodoItem[];
   mindmap: MindMapNode;
   tags: string[];
+}
+
+/** 用户任务优先级（参考听记 v1.5 的任务中心） */
+export type TaskPriority = 'high' | 'medium' | 'low';
+
+/** 任务状态（对齐 SRS FR-T05：待办 / 进行中 / 已完成） */
+export type TaskStatus = 'todo' | 'in_progress' | 'done';
+
+/** 用户手工创建的任务；与从听记待办汇总出的任务一起展示 */
+export interface UserTask {
+  id: string;
+  title: string;
+  description?: string;
+  /** ISO 8601 截止时间（可含时间，可选） */
+  dueDate?: string;
+  priority: TaskPriority;
+  /** 兼容旧数据：done=true 等价 status='done' */
+  status: TaskStatus;
+  done: boolean;
+  createdAt: string;
 }
 
 /** 桌面端音频设备：monitor/loopback 源可用于系统声音采集 */
@@ -122,9 +142,22 @@ export interface TranscriptionSettings {
   outputSimplified: boolean;
 }
 
+/** 字号设置（FR-G05：小 / 标准 / 大 / 超大） */
+export type FontSize = 'small' | 'normal' | 'large' | 'xlarge';
+
+export const FONT_SCALE: Record<FontSize, number> = {
+  small: 0.9,
+  normal: 1,
+  large: 1.1,
+  xlarge: 1.25,
+};
+
 /** 用户设置 */
 export interface AppSettings {
-  theme: 'light' | 'dark';
+  theme: 'system' | 'light' | 'dark';
+  fontSize?: FontSize;
+  /** 默认导出格式（FR-S05） */
+  exportFormat?: 'md' | 'txt';
   model: {
     endpoint: string;
     apiKey: string;
@@ -136,6 +169,10 @@ export interface AppSettings {
   desktop?: DesktopSettings;
   /** 转写偏好（可选，缺省为开启实时预览） */
   transcription?: TranscriptionSettings;
+  /** 任务中心：用户手工创建的个人任务（可选，旧数据缺省为空） */
+  tasks?: UserTask[];
+  /** 首页「精选听记」的记录 id 列表（最多 8 条，可选） */
+  favoriteIds?: string[];
 }
 
 /** 知识库检索命中片段 */
@@ -150,4 +187,12 @@ export interface SearchHit {
 }
 
 /** 应用视图枚举 */
-export type ViewName = 'dashboard' | 'recorder' | 'detail' | 'knowledge' | 'history' | 'settings';
+export type ViewName =
+  | 'dashboard'
+  | 'recorder'
+  | 'detail'
+  | 'knowledge'
+  | 'history'
+  | 'tasks'
+  | 'schedule'
+  | 'settings';

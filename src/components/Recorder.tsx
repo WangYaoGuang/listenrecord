@@ -17,22 +17,32 @@ import {
   Users,
   Volume2,
 } from 'lucide-react';
-import type { AppSettings, AudioDevice, Recording, TodoItem, TranscriptSegment } from '../types';
+import type {
+  AppSettings,
+  AudioDevice,
+  Recording,
+  TodoItem,
+  TranscriptSegment,
+  WhisperSegment,
+} from '../types';
 import { desktop, isDesktop, onTranscribeProgress } from '../lib/ipc';
 import { createSpeechRecognition, RecorderEngine } from '../lib/audio';
 import { buildMindMap, generateSummary, generateTodos } from '../lib/nlp';
-import { formatTime, uid } from '../lib/utils';
+import { formatTime, uid, whisperLanguage } from '../lib/utils';
 
 interface RecorderProps {
   settings: AppSettings;
   onFinish: (record: Recording) => void;
   onCancel: () => void;
+  onUpdateSettings: (settings: AppSettings) => void;
+  /** 有未保存的听记（启动/录音/暂停/收尾）时通知宿主阻止无确认离开。 */
+  onActiveChange?: (active: boolean) => void;
   showToast: (message: string) => void;
   /** 跳转设置页（本地模型管理入口） */
   onOpenSettings?: () => void;
 }
 
-type Phase = 'idle' | 'recording' | 'paused' | 'finishing';
+type Phase = 'idle' | 'starting' | 'recording' | 'paused' | 'finishing';
 
 const SPEAKERS = ['说话人 1', '说话人 2', '说话人 3'];
 
@@ -55,7 +65,15 @@ const DEMO_LINES = [
 ];
 
 /** 核心听记工作台：录音控制、实时转写、波形、分段小结与说话人标记 */
-export default function Recorder({ settings, onFinish, onCancel, showToast, onOpenSettings }: RecorderProps) {
+export default function Recorder({
+  settings,
+  onFinish,
+  onCancel,
+  onUpdateSettings,
+  onActiveChange,
+  showToast,
+  onOpenSettings,
+}: RecorderProps) {
   const [phase, setPhase] = useState<Phase>('idle');
   const [elapsed, setElapsed] = useState(0);
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
@@ -64,8 +82,8 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
   const [level, setLevel] = useState(0);
   const [speaker, setSpeaker] = useState(SPEAKERS[0]);
   const [interim, setInterim] = useState('');
-  const [liveMic, setLiveMic] = useState(true);
-  const [systemAudio, setSystemAudio] = useState(false);
+  /** 录音是否真正捕获到了系统声音（运行时状态）；用户偏好保存在 settings.desktop.audioSource。 */
+  const [systemAudioActive, setSystemAudioActive] = useState(false);
   const [audioDevices, setAudioDevices] = useState<AudioDevice[]>([]);
   const [audioNotice, setAudioNotice] = useState('');
   const [nativeCapture, setNativeCapture] = useState(false);
@@ -98,11 +116,15 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
   const restartTimerRef = useRef<number | null>(null);
   /** L2：致命识别错误后抑制 onend 重启链，避免演示语句与真实预览混写 */
   const recognitionFailedRef = useRef(false);
+  /** 开始流程的会话代次：取消/离开后让仍在 await 的旧启动流程自行回收，不污染下一次录音。 */
+  const sessionRef = useRef(0);
+  const systemAudioEnabled = settings.desktop?.audioSource === 'system+mic';
 
   /** 切换阶段时同步 ref，供异步回调读取最新状态 */
   const setPhaseSafe = (next: Phase) => {
     phaseRef.current = next;
     setPhase(next);
+    onActiveChange?.(next !== 'idle');
   };
 
   /** 桌面端探测系统声音监听源；无源时明确降级，不虚构全平台能力 */
@@ -181,7 +203,8 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
 
   /** 启动演示模式的句子流与模拟波形 */
   const startDemoMode = () => {
-    setLiveMic(false);
+    // 只有确实没有麦克风时才允许注入演示句子；真实麦克风 + Web Speech 不可用时绝不能伪造转写。
+    if (micReadyRef.current) return;
     showToast('未检测到麦克风权限，已切换到演示模式，所有功能仍可体验');
     if (levelTimerRef.current === null) {
       levelTimerRef.current = window.setInterval(() => {
@@ -206,32 +229,46 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
 
   /** 开始听记 */
   const handleStart = async () => {
-    setPhaseSafe('recording');
+    if (phaseRef.current !== 'idle') return;
+    const session = (sessionRef.current += 1);
+    setPhaseSafe('starting');
     elapsedRef.current = 0;
     segmentsRef.current = [];
     handledResultsRef.current = new Set();
     demoIndexRef.current = 0;
     tickRef.current = 0;
+    recognitionFailedRef.current = false;
     setElapsed(0);
     setSegments([]);
     setSummary([]);
     setTodos([]);
     setInterim('');
-    setLiveMic(true);
-    startTimer();
+    setSystemAudioActive(false);
+    setSourceLabel('正在连接麦克风…');
+    micReadyRef.current = false;
+    setMicReady(false);
+
+    const wantsSystemAudio = systemAudioEnabled;
+    let nativeStarted = false;
+    const engine = new RecorderEngine();
+    engineRef.current = engine;
 
     // 桌面端：优先使用原生 monitor 源采集系统声音；失败一律明确降级为仅麦克风
-    if (isDesktop() && systemAudio) {
+    if (isDesktop() && wantsSystemAudio) {
       const monitor = audioDevices.find((device) => device.isMonitor) ?? null;
       if (!monitor) {
-        setSystemAudio(false);
         showToast('系统声音不可用（未检测到监听源），已降级为仅麦克风');
       } else {
         const started = await desktop.startSystemAudioCapture(monitor.id, showToast);
+        if (session !== sessionRef.current) {
+          // 等待期间用户已取消/离开：把刚启动的子进程回收掉。
+          if (started) void desktop.stopSystemAudioCapture();
+          return;
+        }
         if (!started) {
-          setSystemAudio(false);
           showToast('系统声音采集启动失败，已降级为仅麦克风');
         } else {
+          nativeStarted = true;
           nativeCaptureRef.current = true;
           setNativeCapture(true);
           showToast(`系统声音已开始采集：${monitor.name}`);
@@ -239,19 +276,47 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
       }
     }
 
-    const engine = new RecorderEngine();
-    engineRef.current = engine;
-    // 浏览器端继续走 getDisplayMedia 混流；桌面端系统声音由 Rust 单独写入 WAV
-    const result = await engine.start((value) => setLevel(value), isDesktop() ? false : systemAudio);
+    // 浏览器端继续走 getDisplayMedia 混流；桌面端系统声音由 Rust 单独写入 WAV，结束后再合并转写结果。
+    const result = await engine.start((value) => setLevel(value), isDesktop() ? false : wantsSystemAudio);
+    if (session !== sessionRef.current) {
+      // 启动过程中被取消：阻止麦克风/采集进程泄漏，也不再进入录音状态。
+      engine.cleanup();
+      if (nativeStarted) {
+        nativeCaptureRef.current = false;
+        setNativeCapture(false);
+        void desktop.stopSystemAudioCapture();
+      }
+      return;
+    }
     micReadyRef.current = result.microphone;
     setMicReady(result.microphone);
-    if (!result.microphone) startDemoMode();
+    setSystemAudioActive(result.systemAudio);
+
+    if (!result.microphone) {
+      // 无麦克风：演示模式，不启动 Web Speech，避免演示句与真实预览混写。
+      if (nativeStarted) {
+        nativeCaptureRef.current = false;
+        setNativeCapture(false);
+        void desktop.stopSystemAudioCapture();
+      }
+      startDemoMode();
+      setSourceLabel('演示预览（结束后本地转写）');
+      setPhaseSafe('recording');
+      startTimer();
+      return;
+    }
 
     const previewEnabled = settings.transcription?.realtimePreview ?? true;
     if (previewEnabled) {
       setSourceLabel('浏览器预览（可能联网）');
-      recognitionFailedRef.current = false;
       const recognition = createSpeechRecognition();
+      const markPreviewUnavailable = (label: string) => {
+        if (session !== sessionRef.current) return;
+        recognitionFailedRef.current = true;
+        recognitionRef.current = null;
+        setInterim('');
+        setSourceLabel(label);
+      };
       if (recognition) {
         recognition.continuous = true;
         recognition.interimResults = true;
@@ -276,26 +341,28 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
         };
         recognition.onerror = (event) => {
           if (event.error === 'no-speech' || event.error === 'aborted') return;
-          // L2：致命错误后清掉重启链并释放引用；麦克风权限拒绝的降级仍走 startDemoMode，不受影响。
-          recognitionFailedRef.current = true;
+          // L2：致命错误后清掉重启链并释放引用；有真实麦克风时绝不注入演示句冒充预览。
           if (restartTimerRef.current !== null) {
             window.clearTimeout(restartTimerRef.current);
             restartTimerRef.current = null;
           }
-          recognitionRef.current = null;
-          if (phaseRef.current === 'recording') startDemoMode();
+          markPreviewUnavailable('实时预览不可用（可能联网服务受限）· 结束后使用本地转写终稿');
         };
         recognition.onend = () => {
           setInterim('');
-          if (phaseRef.current === 'recording' && !recognitionFailedRef.current) {
+          if (
+            phaseRef.current === 'recording'
+            && session === sessionRef.current
+            && !recognitionFailedRef.current
+          ) {
             if (restartTimerRef.current !== null) window.clearTimeout(restartTimerRef.current);
             restartTimerRef.current = window.setTimeout(() => {
               restartTimerRef.current = null;
-              if (phaseRef.current !== 'recording') return;
+              if (phaseRef.current !== 'recording' || session !== sessionRef.current) return;
               try {
                 recognition.start();
               } catch {
-                startDemoMode();
+                markPreviewUnavailable('实时预览不可用 · 结束后使用本地转写终稿');
               }
             }, 400);
           }
@@ -304,41 +371,42 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
         try {
           recognition.start();
         } catch {
-          startDemoMode();
-          setSourceLabel('演示预览（结束后本地转写）');
+          markPreviewUnavailable('实时预览不可用 · 结束后使用本地转写终稿');
         }
       } else {
-        startDemoMode();
-        setSourceLabel('演示预览（结束后本地转写）');
+        markPreviewUnavailable('实时预览不可用 · 结束后使用本地转写终稿');
       }
     } else {
-      if (!result.microphone) startDemoMode();
-      setSourceLabel(result.microphone ? '等待本地转写终稿' : '演示（本地模型不参与）');
+      setSourceLabel('等待本地转写终稿');
     }
+    setPhaseSafe('recording');
+    startTimer();
   };
 
   /** 暂停 */
   const handlePause = () => {
+    if (phaseRef.current !== 'recording') return;
     setPhaseSafe('paused');
     setLevel(0);
     engineRef.current?.pause();
-    recognitionRef.current?.stop();
-    if (timerRef.current !== null) {
-      window.clearInterval(timerRef.current);
-      timerRef.current = null;
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // 识别可能已经结束
     }
-    if (demoIntervalRef.current !== null) {
-      window.clearInterval(demoIntervalRef.current);
-      demoIntervalRef.current = null;
-    }
+    // 原生系统声音采集是独立子进程，必须一起暂停，否则暂停期间仍会写入导致与计时/麦克风错位。
+    if (nativeCaptureRef.current) void desktop.pauseSystemAudioCapture(showToast);
+    clearTimers();
   };
 
   /** 继续 */
   const handleResume = () => {
+    if (phaseRef.current !== 'paused') return;
     setPhaseSafe('recording');
     engineRef.current?.resume();
     startTimer();
-    if (!liveMic) startDemoMode();
+    if (!micReadyRef.current) startDemoMode();
+    if (nativeCaptureRef.current) void desktop.resumeSystemAudioCapture(showToast);
     try {
       recognitionRef.current?.start();
     } catch {
@@ -348,6 +416,8 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
 
   /** 结束并生成记录 */
   const handleStop = async () => {
+    if (phaseRef.current !== 'recording' && phaseRef.current !== 'paused') return;
+    const session = sessionRef.current;
     setPhaseSafe('finishing');
     clearTimers();
     setLevel(0);
@@ -356,63 +426,90 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
     } catch {
       // 识别可能已经结束
     }
-    await engineRef.current?.stop();
+    const engine = engineRef.current;
+    await engine?.stop();
+    // 本次录音没有回放入口，立即释放 Blob URL，避免 URL 注册表长期持有每场录音的音频。
+    engine?.releaseAudioUrl();
 
+    let systemWavPath: string | null = null;
     if (nativeCaptureRef.current) {
-      const wavPath = await desktop.stopSystemAudioCapture(showToast);
+      systemWavPath = await desktop.stopSystemAudioCapture(showToast);
       nativeCaptureRef.current = false;
       setNativeCapture(false);
-      if (wavPath) showToast(`系统声音已保存到 ${wavPath}`);
+      if (systemWavPath) showToast('系统声音采集完成，正在并入本地转写…');
     }
 
     // 本地 whisper 终稿：有真实 PCM 且模型就绪时整段转写，覆盖浏览器/演示预览。
     // 演示模式或无真实音频时绝不调用本地模型，避免「假离线转写」误导。
     let finalSegments = segmentsRef.current;
     let finalSource = sourceLabel;
-    const wavBytes = engineRef.current?.getWavBytes() ?? null;
-    const whisperLanguage = settings.language.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+    const wavBytes = engine?.getWavBytes() ?? null;
+    const whisperLang = whisperLanguage(settings.language);
+    const simplified = settings.transcription?.outputSimplified ?? true;
 
     if (isDesktop() && micReadyRef.current && wavBytes && wavBytes.length > 44) {
       const status = await desktop.whisperStatus();
       if (status?.state === 'ready' || status?.state === 'busy') {
         setWhisperBusy(true);
         setTranscribeProgress(null);
-        showToast(status.state === 'busy'
-          ? '上一轮本地转写仍在进行，本次已排队，请稍候…'
-          : '本地转写中（约 5–30 秒），完成后覆盖为终稿…');
-        const transcription = await desktop.whisperTranscribeWav(
+        showToast(systemWavPath
+          ? '本地转写中（麦克风 + 系统声音），完成后覆盖为终稿…'
+          : status.state === 'busy'
+            ? '上一轮本地转写仍在进行，本次已排队，请稍候…'
+            : '本地转写中（约 5–30 秒），完成后覆盖为终稿…');
+        const microphoneResult = await desktop.whisperTranscribeWav(
           wavBytes,
-          whisperLanguage,
+          whisperLang,
           showToast,
           false, // R5：默认不落盘原始 WAV，避免长期运行磁盘无限增长
-          settings.transcription?.outputSimplified ?? true,
+          simplified,
         );
+        // 桌面端系统声音由 Rust 单独录成 WAV；此前只落盘不转写，导致系统声音永远进不了纪要。
+        const systemResult = systemWavPath
+          ? await desktop.whisperTranscribeFile(systemWavPath, whisperLang, showToast, simplified, true)
+          : null;
+        if (systemWavPath && !systemResult) {
+          showToast(`系统声音转写失败，已保留 WAV：${systemWavPath}`);
+        }
         setWhisperBusy(false);
         setTranscribeProgress(null);
-        if (transcription && transcription.segments.length > 0) {
-          finalSegments = transcription.segments
+        const toSegments = (segments: WhisperSegment[] | undefined, speaker: string): TranscriptSegment[] =>
+          (segments ?? [])
             .map((segment) => ({
               id: uid('seg'),
-              speaker: speakerRef.current,
+              speaker,
               text: segment.text.trim(),
               offset: segment.startMs / 1000,
               time: formatTime(segment.startMs / 1000),
             }))
             .filter((segment) => segment.text.length > 0);
-          finalSource = `本地模型（${transcription.model}）`;
+        const microphoneSegments = toSegments(microphoneResult?.segments, speakerRef.current);
+        const systemSegments = toSegments(systemResult?.segments, '系统声音');
+        if (microphoneSegments.length > 0 || systemSegments.length > 0) {
+          finalSegments = [...microphoneSegments, ...systemSegments].sort((a, b) => a.offset - b.offset);
+          const modelName = microphoneResult?.model ?? systemResult?.model ?? 'whisper';
+          finalSource = `本地模型（${modelName}${systemSegments.length > 0 ? ' + 系统声音' : ''}）`;
           segmentsRef.current = finalSegments;
           setSegments(finalSegments);
-          showToast(`本地转写完成：${finalSegments.length} 段 · ${transcription.model}${transcription.segmented ? ` · ${transcription.chunkCount} 块` : ''}`);
+          showToast(
+            `本地转写完成：${finalSegments.length} 段 · ${modelName}`
+            + `${systemSegments.length > 0 ? '（含系统声音）' : ''}`
+            + `${microphoneResult?.segmented ? ` · ${microphoneResult.chunkCount} 块` : ''}`,
+          );
         } else {
-          showToast('本地转写未执行成功：已保留预览文本，可到设置页检查模型状态');
+          showToast('本地转写未执行成功：已保留现有转写文本，可到设置页检查模型状态');
         }
       } else {
-        showToast('本地转写未执行：模型未加载，已保留预览文本。可在设置页下载并加载模型。');
+        showToast(systemWavPath
+          ? `本地转写未执行：模型未加载。系统声音 WAV 已保存在 ${systemWavPath}，可在设置页加载模型后手动试转写。`
+          : '本地转写未执行：模型未加载，已保留现有转写文本。可在设置页下载并加载模型。');
       }
     } else if (isDesktop() && micReadyRef.current && !wavBytes) {
-      showToast('未获取到麦克风 PCM，本地转写未执行：已保留预览文本');
+      showToast('未获取到麦克风 PCM，本地转写未执行：已保留现有转写文本');
     }
 
+    // 收尾期间若用户确认离开/组件已卸载，不再把异步结果写回应用状态。
+    if (session !== sessionRef.current) return;
     setSourceLabel(finalSource);
     const finalSummary = finalSegments.length > 0 ? generateSummary(finalSegments) : ['本次听记未捕获到有效语音内容。'];
     const finalTodos = generateTodos(finalSegments);
@@ -433,40 +530,51 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
       mindmap: buildMindMap(title, finalSegments, finalSummary, finalTodos),
       tags: ['本机听记', finalSource],
     };
+    onActiveChange?.(false);
     onFinish(record);
   };
 
   /** 放弃本次听记并回到工作台 */
   const handleCancel = async () => {
+    // 收尾阶段已经在转写/生成纪要，不允许中途取消导致异步 onFinish 在卸载后仍写入记录。
+    if (phaseRef.current === 'finishing') return;
     if (phaseRef.current === 'recording' || phaseRef.current === 'paused') {
       if (!window.confirm('放弃本次听记？当前内容不会被保存。')) return;
     }
+    sessionRef.current += 1;
     setPhaseSafe('idle');
     clearTimers();
     if (nativeCaptureRef.current) {
-      void desktop.stopSystemAudioCapture(showToast);
       nativeCaptureRef.current = false;
       setNativeCapture(false);
+      void desktop.stopSystemAudioCapture(showToast);
     }
     try {
       recognitionRef.current?.abort();
     } catch {
       // 忽略
     }
+    recognitionRef.current = null;
     // F4：先等 stop() 完成再卸载组件，否则 cleanup() 会清空 chunks 导致回放丢失。
-    await engineRef.current?.stop();
+    const engine = engineRef.current;
+    engineRef.current = null;
+    await engine?.stop();
+    engine?.releaseAudioUrl();
+    onActiveChange?.(false);
     onCancel();
   };
 
   /** 组件卸载时释放所有资源 */
   useEffect(() => {
     return () => {
+      sessionRef.current += 1;
       clearTimers();
       try {
         recognitionRef.current?.abort();
       } catch {
         // 忽略
       }
+      engineRef.current?.releaseAudioUrl();
       engineRef.current?.cleanup();
       if (nativeCaptureRef.current) {
         void desktop.stopSystemAudioCapture();
@@ -475,6 +583,19 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /** 有未保存录音时阻止应用内无确认跳转与浏览器直接关闭。 */
+  useEffect(() => {
+    if (phase === 'idle') return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [phase]);
+
+  useEffect(() => () => onActiveChange?.(false), [onActiveChange]);
 
   /** 转写列表自动滚动到底部 */
   useEffect(() => {
@@ -506,7 +627,15 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
             </div>
             <span className={`chip ${isRecording ? '!bg-rose-50 !text-rose-600 dark:!bg-rose-900/20' : ''}`}>
               <span className={`h-1.5 w-1.5 rounded-full ${isRecording ? 'animate-pulse bg-rose-500' : 'bg-slate-400'}`} />
-              {phase === 'recording' ? '正在听记' : phase === 'paused' ? '已暂停' : phase === 'finishing' ? (whisperBusy ? '本地转写中…' : '正在生成…') : '准备就绪'}
+              {phase === 'recording'
+                ? '正在听记'
+                : phase === 'paused'
+                  ? '已暂停'
+                  : phase === 'starting'
+                    ? '正在连接…'
+                    : phase === 'finishing'
+                      ? (whisperBusy ? '本地转写中…' : '正在生成…')
+                      : '准备就绪'}
             </span>
           </div>
 
@@ -530,21 +659,27 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
                 {formatTime(elapsed)}
               </div>
               <p className="mt-1 text-xs text-slate-400">
-                {!micReady
-                  ? '演示模式 · 无麦克风也能体验完整流程'
-                  : !liveMic
-                    ? '实时预览不可用 · 结束后由本地模型转写终稿'
-                    : nativeCapture
-                      ? '麦克风 + 系统声音（原生采集）已连接'
-                      : systemAudio
-                        ? '麦克风 + 系统声音已连接 · 转写在本机完成'
-                        : '麦克风已连接 · 转写在本机完成'}
+                {phase === 'idle'
+                  ? '点击开始，首次使用会请求麦克风权限'
+                  : phase === 'starting'
+                    ? '正在连接麦克风…'
+                    : !micReady
+                      ? '演示模式 · 无麦克风也能体验完整流程'
+                      : nativeCapture
+                        ? '麦克风 + 系统声音（原生采集）已连接 · 结束后合并转写'
+                        : systemAudioActive
+                          ? '麦克风 + 系统声音已连接 · 转写在本机完成'
+                          : '麦克风已连接 · 结束由本地模型转写终稿'}
               </p>
             </div>
 
             {/* 控制按钮 */}
             <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
-              <button onClick={handleCancel} className="btn-outline !px-3.5">
+              <button
+                onClick={handleCancel}
+                disabled={phase === 'finishing'}
+                className="btn-outline !px-3.5 disabled:opacity-50"
+              >
                 <ChevronLeft size={16} /> 返回
               </button>
               {phase === 'idle' && (
@@ -564,6 +699,11 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
                     <CircleStop size={18} /> 结束并生成纪要
                   </button>
                 </>
+              )}
+              {phase === 'starting' && (
+                <span className="flex items-center gap-2 text-sm text-slate-500">
+                  <Loader2 size={17} className="animate-spin" /> 正在连接麦克风…
+                </span>
               )}
               {phase === 'paused' && (
                 <>
@@ -591,24 +731,30 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
             <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
               <button
                 onClick={() => {
-                  const next = !systemAudio;
-                  setSystemAudio(next);
+                  const next = !systemAudioEnabled;
+                  onUpdateSettings({
+                    ...settings,
+                    desktop: {
+                      ...settings.desktop!,
+                      audioSource: next ? 'system+mic' : 'microphone',
+                    },
+                  });
                   if (next && isDesktop() && !audioDevices.some((device) => device.isMonitor)) {
                     showToast('当前无系统声音监听源，开始听记时会自动降级为仅麦克风');
                   }
                 }}
-                disabled={isRecording || phase === 'paused'}
+                disabled={phase !== 'idle'}
                 className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                  systemAudio
+                  systemAudioEnabled
                     ? 'border-brand-400 bg-brand-50 text-brand-600 dark:border-brand-700 dark:bg-brand-900/30 dark:text-brand-300'
                     : 'border-slate-200 text-slate-500 hover:border-brand-300 dark:border-slate-700 dark:text-slate-400'
                 }`}
               >
-                <Volume2 size={14} /> 同时录制系统声音：{systemAudio ? '已开启' : '未开启'}
+                <Volume2 size={14} /> 同时录制系统声音：{systemAudioEnabled ? '已开启' : '未开启'}
               </button>
               <span className="text-[11px] text-slate-400">
                 {isDesktop()
-                  ? '桌面端使用系统监听源单独录制 WAV；无监听源时自动降级仅麦克风'
+                  ? '桌面端使用系统监听源单独录制 WAV，结束后与麦克风一起转写；无监听源时自动降级'
                   : '浏览器端会询问共享屏幕音频权限，取消则自动降级为仅麦克风'}
               </span>
             </div>
@@ -742,10 +888,10 @@ export default function Recorder({ settings, onFinish, onCancel, showToast, onOp
             <ShieldCheck size={15} /> 隐私承诺
           </div>
           <p className="mt-2 text-[11px] leading-relaxed text-emerald-700/70 dark:text-emerald-300/70">
-            录音结束后由本机 whisper 模型整段转写出终稿，全程离线；只有文字摘要在启用自定义模型时才发往你配置的服务。没有统计 SDK。
+            录音结束后由本机 whisper 模型整段转写出终稿，模型加载后无需联网；自定义模型配置本期仅用于手动「测试连接」，不会把纪要发送到外部。没有统计 SDK。
           </p>
           <p className="mt-2 text-[11px] leading-relaxed text-amber-700/70 dark:text-amber-300/70">
-            能力边界：实时预览由 Web Speech 提供，Chrome 下可能联网上传音频（设置页可关闭）；Linux WebKitGTK 支持不稳定时会进入演示模式，演示模式不会调用本地模型。
+            能力边界：实时预览由 Web Speech 提供，Chrome 下可能联网上传音频（设置页可关闭）；预览不可用时不会伪造文字，仍按真实录音在结束后尝试本地转写；无麦克风时进入演示模式，演示模式不调用本地模型。
           </p>
           <button
             onClick={() => {

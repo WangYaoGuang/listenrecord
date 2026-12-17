@@ -2,8 +2,10 @@ import { useState, type ReactNode } from 'react';
 import {
   AudioLines,
   BookOpenText,
+  CalendarDays,
   History,
   LayoutDashboard,
+  ListChecks,
   Menu,
   Mic,
   Moon,
@@ -17,7 +19,7 @@ import type { ViewName } from '../types';
 interface LayoutProps {
   view: ViewName;
   navigate: (view: ViewName) => void;
-  theme: 'light' | 'dark';
+  theme: 'system' | 'light' | 'dark';
   onToggleTheme: () => void;
   children: ReactNode;
 }
@@ -27,6 +29,8 @@ const NAV_ITEMS: Array<{ key: ViewName; label: string; icon: typeof LayoutDashbo
   { key: 'recorder', label: '开始听记', icon: Mic },
   { key: 'knowledge', label: '知识库问答', icon: BookOpenText },
   { key: 'history', label: '历史记录', icon: History },
+  { key: 'tasks', label: '任务', icon: ListChecks },
+  { key: 'schedule', label: '日程', icon: CalendarDays },
   { key: 'settings', label: '设置', icon: SettingsIcon },
 ];
 
@@ -84,7 +88,7 @@ export default function Layout({ view, navigate, theme, onToggleTheme, children 
             <ShieldCheck size={15} /> 本机优先 · 隐私保护
           </div>
           <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
-            录音、转写、说话人分离与检索均在本机完成，不上传、不统计。
+            录音、本地转写、说话人标记与检索均在本机完成；Web Speech 实时预览可能联网，可在设置中关闭。
           </p>
         </div>
         <div className="mt-4 flex items-center justify-between px-1 text-[11px] text-slate-600">
@@ -143,10 +147,10 @@ export default function Layout({ view, navigate, theme, onToggleTheme, children 
             <button
               onClick={onToggleTheme}
               className="rounded-xl p-2.5 text-slate-500 transition hover:bg-slate-100 hover:text-brand-600 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-brand-300"
-              title={theme === 'light' ? '切换到深色主题' : '切换到浅色主题'}
+              title={theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
               aria-label="切换主题"
             >
-              {theme === 'light' ? <Moon size={18} /> : <Sun size={18} />}
+              {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
             </button>
             <button onClick={() => go('recorder')} className="btn-primary !px-3.5 !py-2 sm:!px-4">
               <Mic size={16} />
@@ -157,6 +161,18 @@ export default function Layout({ view, navigate, theme, onToggleTheme, children 
 
         <main className="mx-auto w-full max-w-[1400px] px-4 py-6 sm:px-8 sm:py-8">{children}</main>
       </div>
+
+      {/* FR-G02：全局浮动录音入口，所有页面右下角可见 */}
+      {view !== 'recorder' && (
+        <button
+          onClick={() => go('recorder')}
+          className="fixed bottom-6 right-6 z-40 flex h-14 w-14 items-center justify-center rounded-full bg-brand-600 text-white shadow-lg shadow-brand-600/30 transition hover:scale-105 hover:bg-brand-700 active:scale-95"
+          title="开始听记"
+          aria-label="开始听记"
+        >
+          <Mic size={22} />
+        </button>
+      )}
     </div>
   );
 }

@@ -7,10 +7,23 @@ export function uid(prefix = 'id'): string {
 
 /** 秒数 -> mm:ss */
 export function formatTime(totalSeconds: number): string {
-  const safe = Math.max(0, Math.floor(totalSeconds));
+  const safe = Number.isFinite(totalSeconds) ? Math.max(0, Math.floor(totalSeconds)) : 0;
   const minutes = Math.floor(safe / 60);
   const seconds = safe % 60;
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+/** Web Speech 语言标签 → whisper 支持的语言码（当前仅中文 / 英文）。 */
+export function whisperLanguage(locale: string | undefined): 'zh' | 'en' {
+  return (locale ?? '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+}
+
+/** 记录来源的展示文案（Web 与桌面导出一致）。 */
+export function sourceLabel(source: 'live' | 'demo' | 'file' | 'note' | string): string {
+  if (source === 'demo') return '演示数据';
+  if (source === 'file') return '文件导入';
+  if (source === 'note') return '速记文本';
+  return '本机实时听记';
 }
 
 /** ISO 时间 -> 友好的中文日期 */

@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { BookOpenText, CornerDownRight, Search, Sparkles } from 'lucide-react';
+import { BookOpenText, CornerDownRight, History, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
 import type { Recording, SearchHit } from '../types';
 import { searchKnowledge } from '../lib/nlp';
 import { formatDate } from '../lib/utils';
@@ -10,6 +10,13 @@ interface KnowledgeProps {
 }
 
 const EXAMPLES = ['上线节奏', '隐私问题', '待办责任人', '灰度', '知识库检索', '方言'];
+
+interface QuestionSession {
+  id: string;
+  query: string;
+  hits: SearchHit[];
+  createdAt: string;
+}
 
 /** 高亮命中的关键词 */
 function highlight(text: string, keywords: string[]): ReactNode {
@@ -33,15 +40,93 @@ export default function Knowledge({ records, onOpenDetail }: KnowledgeProps) {
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searched, setSearched] = useState(false);
+  const [sessions, setSessions] = useState<QuestionSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
 
   const doSearch = (value: string) => {
+    if (!value.trim()) return;
     setQuery(value);
-    setHits(searchKnowledge(records, value));
+    const result = searchKnowledge(records, value);
+    const session: QuestionSession = {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      query: value,
+      hits: result,
+      createdAt: new Date().toISOString(),
+    };
+    setSessions((previous) => [session, ...previous].slice(0, 50));
+    setActiveSessionId(session.id);
+    setHits(result);
     setSearched(true);
+  };
+
+  const restoreSession = (session: QuestionSession) => {
+    setQuery(session.query);
+    setHits(session.hits);
+    setSearched(true);
+    setActiveSessionId(session.id);
+    setShowHistory(false);
+  };
+
+  const newConversation = () => {
+    setQuery('');
+    setHits([]);
+    setSearched(false);
+    setActiveSessionId(null);
+    setShowHistory(false);
   };
 
   return (
     <div className="mx-auto max-w-4xl space-y-6">
+      {/* FR-K04：问答历史侧栏与新对话 */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs text-slate-400">
+          <BookOpenText size={14} className="text-brand-500" /> 本地检索 · 不上传提问内容
+        </div>
+        <div className="flex gap-2">
+          <button onClick={() => setShowHistory((value) => !value)} className="btn-outline !px-3 !py-1.5 !text-xs">
+            <History size={14} /> 问答历史{sessions.length > 0 ? ` (${sessions.length})` : ''}
+          </button>
+          <button onClick={newConversation} className="btn-outline !px-3 !py-1.5 !text-xs">
+            <Plus size={14} /> 新对话
+          </button>
+        </div>
+      </div>
+
+      {showHistory && (
+        <section className="card p-4">
+          <h2 className="mb-3 flex items-center gap-1.5 text-sm font-semibold text-slate-700 dark:text-slate-200">
+            <History size={15} /> 问答历史
+          </h2>
+          {sessions.length === 0 ? (
+            <p className="py-6 text-center text-xs text-slate-400">还没有问答记录。</p>
+          ) : (
+            <div className="space-y-2">
+              {sessions.map((session) => (
+                <div key={session.id} className={`flex items-center gap-2 rounded-xl border p-2.5 ${session.id === activeSessionId ? 'border-brand-300 bg-brand-50/60 dark:border-brand-700 dark:bg-brand-900/20' : 'border-slate-100 dark:border-slate-800'}`}>
+                  <button onClick={() => restoreSession(session)} className="min-w-0 flex-1 text-left">
+                    <p className="truncate text-xs font-medium text-slate-700 dark:text-slate-200">{session.query}</p>
+                    <p className="mt-0.5 text-[10px] text-slate-400">
+                      {session.hits.length} 条结果 · {formatDate(session.createdAt)}
+                    </p>
+                  </button>
+                  <button
+                    onClick={() => {
+                      setSessions((previous) => previous.filter((item) => item.id !== session.id));
+                      if (session.id === activeSessionId) newConversation();
+                    }}
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-500"
+                    title="删除这条问答历史"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
       <section className="card overflow-hidden">
         <div className="bg-gradient-to-br from-slate-900 to-brand-900 px-6 py-8 text-white sm:px-10">
           <div className="flex items-center gap-2 text-xs text-brand-200">

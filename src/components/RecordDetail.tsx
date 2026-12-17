@@ -9,10 +9,11 @@ import {
   ListChecks,
   Network,
   Search,
+  Star,
   Trash2,
 } from 'lucide-react';
 import type { Recording } from '../types';
-import { copyText, downloadText, formatDate, formatTime } from '../lib/utils';
+import { copyText, downloadText, formatDate, formatTime, sourceLabel } from '../lib/utils';
 import { exportRecordingMarkdown, isDesktop } from '../lib/ipc';
 import { toMarkdown } from '../lib/nlp';
 import MindMap from './MindMap';
@@ -21,6 +22,8 @@ interface RecordDetailProps {
   record: Recording;
   onBack: () => void;
   onToggleTodo: (todoId: string) => void;
+  isFavorite: boolean;
+  onToggleFavorite: (id: string) => void;
   onDelete: (id: string) => void;
   showToast: (message: string) => void;
 }
@@ -34,7 +37,15 @@ const TABS: Array<{ key: Tab; label: string; icon: typeof FileText }> = [
 ];
 
 /** 纪要详情页：摘要、待办、逐句转写、思维导图、复制与导出 */
-export default function RecordDetail({ record, onBack, onToggleTodo, onDelete, showToast }: RecordDetailProps) {
+export default function RecordDetail({
+  record,
+  onBack,
+  onToggleTodo,
+  isFavorite,
+  onToggleFavorite,
+  onDelete,
+  showToast,
+}: RecordDetailProps) {
   const [tab, setTab] = useState<Tab>('summary');
   const [filter, setFilter] = useState('');
   const [copied, setCopied] = useState(false);
@@ -63,7 +74,7 @@ export default function RecordDetail({ record, onBack, onToggleTodo, onDelete, s
       return;
     }
     // 浏览器端保持原有下载行为
-    const safeName = record.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 40);
+    const safeName = record.title.replace(/[\\/:*?"<>|\r\n]/g, '_').trim().slice(0, 40) || '未命名';
     downloadText(`听记-${safeName}.md`, toMarkdown(record));
     showToast('Markdown 文件已导出');
   };
@@ -87,7 +98,7 @@ export default function RecordDetail({ record, onBack, onToggleTodo, onDelete, s
               <span className="chip">时长 {formatTime(record.duration)}</span>
               <span className="chip">{record.segments.length} 句转写</span>
               {record.tags.map((tag) => <span key={tag} className="chip">{tag}</span>)}
-              <span className="chip">{record.source === 'demo' ? '演示数据' : '本机实时听记'}</span>
+              <span className="chip">{sourceLabel(record.source)}</span>
             </div>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -97,6 +108,14 @@ export default function RecordDetail({ record, onBack, onToggleTodo, onDelete, s
             </button>
             <button onClick={handleExport} className="btn-outline">
               <Download size={16} /> 导出
+            </button>
+            <button
+              onClick={() => onToggleFavorite(record.id)}
+              className={`btn-outline ${isFavorite ? '!border-amber-300 !text-amber-600 dark:!border-amber-700 dark:!text-amber-300' : ''}`}
+              title={isFavorite ? '从首页精选移除' : '在首页精选展示（最多 8 条）'}
+            >
+              <Star size={16} fill={isFavorite ? 'currentColor' : 'none'} />
+              {isFavorite ? '已精选' : '设为精选'}
             </button>
             <button
               onClick={handleDelete}

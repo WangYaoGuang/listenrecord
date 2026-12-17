@@ -6,7 +6,7 @@
  *   `%APPDATA%/listenrecord/records.json` 与 `settings.json`；文件读取失败自动回退缓存。
  */
 import { desktop, exportAllData, isDesktop, writeTextFile } from './ipc';
-import type { AppSettings, DesktopSettings, Recording } from '../types';
+import type { AppSettings, DesktopSettings, FontSize, Recording, TaskStatus, UserTask } from '../types';
 import { createSeedRecords } from './seed';
 
 const RECORDS_KEY = 'listenrecord.records.v1';
@@ -23,6 +23,8 @@ export const DEFAULT_DESKTOP: DesktopSettings = {
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'light',
+  fontSize: 'normal',
+  exportFormat: 'md',
   model: {
     endpoint: 'https://api.openai.com/v1/chat/completions',
     apiKey: '',
@@ -31,6 +33,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   language: 'zh-CN',
   desktop: { ...DEFAULT_DESKTOP },
   transcription: { realtimePreview: true, outputSimplified: true },
+  tasks: [],
+  favoriteIds: [],
 };
 
 /** 存储适配器接口：业务组件只依赖它，不感知数据落在内存还是文件。 */
@@ -96,6 +100,8 @@ class FileStorageAdapter implements StorageAdapter {
 }
 
 let activeAdapter: StorageAdapter = new LocalStorageAdapter();
+/** 本次会话是否已切到桌面文件存储；不依赖可能写入失败的 localStorage 标记。 */
+let desktopFileStorageActive = false;
 
 /** 当前生效的适配器。 */
 export function getAdapter(): StorageAdapter {
@@ -105,6 +111,12 @@ export function getAdapter(): StorageAdapter {
 /** 迁移完成后切换到文件适配器。 */
 export function activateDesktopStorage(dataDir: string): void {
   activeAdapter = new FileStorageAdapter(dataDir);
+  desktopFileStorageActive = true;
+}
+
+/** 当前进程是否已经启用桌面文件存储（供设置页展示迁移状态）。 */
+export function isDesktopFileStorageActive(): boolean {
+  return desktopFileStorageActive;
 }
 
 /** 读取全部听记记录；首次使用时写入演示种子数据 */
@@ -148,7 +160,12 @@ export async function initializeDesktopStorage(
   showToast?: (message: string) => void,
   force = false,
 ): Promise<boolean> {
-  if (force) return initializeDesktopStorageImpl(showToast, true);
+  if (force) {
+    // 强制迁移（设置页「重新检查数据迁移」）由调用方完成二次确认；成功/失败结果同样写回单例，
+    // 避免之前缓存的 false 让后续普通初始化误以为仍处于兼容模式。
+    migrationPromise = initializeDesktopStorageImpl(showToast, true);
+    return migrationPromise;
+  }
   if (!migrationPromise) {
     migrationPromise = initializeDesktopStorageImpl(showToast, false);
   }
@@ -160,6 +177,10 @@ async function initializeDesktopStorageImpl(
   force = false,
 ): Promise<boolean> {
   if (!isDesktop()) return false;
+  if (force && desktopFileStorageActive) {
+    showToast?.('已在使用桌面数据文件，无需重复迁移');
+    return true;
+  }
   const dataDir = await desktop.dataDir(showToast);
   if (!dataDir) return false;
 
@@ -168,15 +189,35 @@ async function initializeDesktopStorageImpl(
     return true;
   }
 
-  const confirmed = window.confirm(
-    '听记当前的数据保存在浏览器存储中。\n\n' +
-      '是否迁移到桌面数据文件（records.json / settings.json）？\n' +
-      '下一步会先弹出备份对话框，将当前数据导出为 JSON。\n\n' +
-      '取消则继续使用兼容模式，数据仍保存在 localStorage。',
-  );
-  if (!confirmed) {
-    showToast?.('已保留兼容模式，数据仍保存在 localStorage');
-    return false;
+  if (!force) {
+    // 已有桌面数据文件时优先继续使用文件，而不是重新询问「从浏览器缓存迁移」把它们覆盖掉。
+    // 这同时兜底了迁移成功后 localStorage 标记因配额写不进去、下次启动误判为未迁移的情况。
+    const existingRecords = await desktop.readTextFile(joinPath(dataDir, 'records.json'));
+    const existingSettings = await desktop.readTextFile(joinPath(dataDir, 'settings.json'));
+    if (existingRecords !== null || existingSettings !== null) {
+      try {
+        localStorage.setItem(MIGRATED_KEY, '1');
+      } catch (error) {
+        console.warn('[ListenRecord] 迁移标记写入失败，但已检测到桌面数据文件，继续使用文件存储。', error);
+      }
+      activateDesktopStorage(dataDir);
+      showToast?.('已检测到桌面数据文件，继续使用文件存储');
+      return true;
+    }
+  }
+
+  // force=true 时调用方（设置页）已弹过确认框，不再重复确认。
+  if (!force) {
+    const confirmed = window.confirm(
+      '听记当前的数据保存在浏览器存储中。\n\n' +
+        '是否迁移到桌面数据文件（records.json / settings.json）？\n' +
+        '下一步会先弹出备份对话框，将当前数据导出为 JSON。\n\n' +
+        '取消则继续使用兼容模式，数据仍保存在 localStorage。',
+    );
+    if (!confirmed) {
+      showToast?.('已保留兼容模式，数据仍保存在 localStorage');
+      return false;
+    }
   }
 
   const backupPath = await exportAllData(loadRecords(), loadSettings(), showToast);
@@ -192,7 +233,12 @@ async function initializeDesktopStorageImpl(
     return false;
   }
 
-  localStorage.setItem(MIGRATED_KEY, '1');
+  try {
+    localStorage.setItem(MIGRATED_KEY, '1');
+  } catch (error) {
+    // 迁移本身已成功落盘；本地缓存写不进（例如配额已满）也不能让初始化抛错导致界面卡在未水合状态。
+    console.warn('[ListenRecord] 迁移标记写入失败，文件数据已保存。', error);
+  }
   activateDesktopStorage(dataDir);
   showToast?.('迁移完成，数据已保存到桌面数据文件');
   return true;
@@ -206,7 +252,7 @@ export async function hydrateFromDesktop(
   showToast?: (message: string) => void,
 ): Promise<{ records: Recording[] | null; settings: AppSettings | null }> {
   const empty = { records: null, settings: null };
-  if (!isDesktop() || localStorage.getItem(MIGRATED_KEY) !== '1') return empty;
+  if (!isDesktop() || !desktopFileStorageActive) return empty;
   const dataDir = await desktop.dataDir(showToast);
   if (!dataDir) return empty;
 
@@ -220,7 +266,6 @@ export async function hydrateFromDesktop(
       const parsed: unknown = JSON.parse(recordsRaw);
       if (Array.isArray(parsed)) {
         records = parsed as Recording[];
-        localStorage.setItem(RECORDS_KEY, recordsRaw);
       }
     } catch (error) {
       console.warn('[ListenRecord] records.json 格式错误，继续使用本地缓存。', error);
@@ -230,12 +275,32 @@ export async function hydrateFromDesktop(
     try {
       const parsed = JSON.parse(settingsRaw) as Partial<AppSettings>;
       settings = normalizeSettings(parsed);
-      localStorage.setItem(SETTINGS_KEY, settingsRaw);
-      if (settings.theme === 'light' || settings.theme === 'dark') {
-        localStorage.setItem(THEME_KEY, settings.theme);
-      }
     } catch (error) {
       console.warn('[ListenRecord] settings.json 格式错误，继续使用本地缓存。', error);
+    }
+  }
+  if (settings && records) {
+    settings = {
+      ...settings,
+      favoriteIds: normalizeFavoriteIds(settings.favoriteIds, records),
+    };
+  }
+
+  // 缓存回写只是加速下次启动；绝不能因为 localStorage 配额不足就丢掉已经解析成功的文件数据，
+  // 更不能用旧缓存反写覆盖 records.json（长会议记录超过 5MB 时必然触发）。
+  if (records && recordsRaw !== null) {
+    try {
+      localStorage.setItem(RECORDS_KEY, recordsRaw);
+    } catch (error) {
+      console.warn('[ListenRecord] records.json 已读取，但浏览器缓存回写失败（容量不足？），仍使用文件数据。', error);
+    }
+  }
+  if (settings && settingsRaw !== null) {
+    try {
+      localStorage.setItem(SETTINGS_KEY, settingsRaw);
+      localStorage.setItem(THEME_KEY, settings.theme);
+    } catch (error) {
+      console.warn('[ListenRecord] settings.json 已读取，但浏览器缓存回写失败（容量不足？），仍使用文件设置。', error);
     }
   }
   return { records, settings };
@@ -280,8 +345,57 @@ function readLocalSettings(): AppSettings {
     const parsed = raw ? (JSON.parse(raw) as Partial<AppSettings>) : {};
     return normalizeSettings(parsed, theme === 'light' || theme === 'dark' ? theme : undefined);
   } catch {
-    return { ...DEFAULT_SETTINGS, model: { ...DEFAULT_SETTINGS.model } };
+    return {
+      ...DEFAULT_SETTINGS,
+      model: { ...DEFAULT_SETTINGS.model },
+      desktop: { ...DEFAULT_DESKTOP },
+      transcription: { ...DEFAULT_SETTINGS.transcription! },
+      tasks: [],
+      favoriteIds: [],
+    };
   }
+}
+
+/** 归一化用户任务，丢弃旧数据/损坏文件中的非法条目。 */
+const TASK_STATUSES: TaskStatus[] = ['todo', 'in_progress', 'done'];
+
+function normalizeTasks(raw: unknown): UserTask[] {
+  if (!Array.isArray(raw)) return [];
+  const tasks: UserTask[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as Partial<UserTask>;
+    if (typeof candidate.id !== 'string' || typeof candidate.title !== 'string') continue;
+    if (candidate.id.trim() === '' || candidate.title.trim() === '') continue;
+    const legacyDone = candidate.done === true;
+    const status = TASK_STATUSES.includes(candidate.status as TaskStatus)
+      ? (candidate.status as TaskStatus)
+      : (legacyDone ? 'done' : 'todo');
+    tasks.push({
+      id: candidate.id,
+      title: candidate.title,
+      description: typeof candidate.description === 'string' ? candidate.description : undefined,
+      dueDate: typeof candidate.dueDate === 'string' && !Number.isNaN(new Date(candidate.dueDate).getTime())
+        ? candidate.dueDate
+        : undefined,
+      priority: candidate.priority === 'high' || candidate.priority === 'low' ? candidate.priority : 'medium',
+      status,
+      done: status === 'done',
+      createdAt: typeof candidate.createdAt === 'string'
+        ? candidate.createdAt
+        : new Date().toISOString(),
+    });
+  }
+  return tasks;
+}
+
+function normalizeFavoriteIds(raw: unknown, records?: Recording[] | null): string[] {
+  if (!Array.isArray(raw)) return [];
+  const ids = raw.filter((item): item is string => typeof item === 'string');
+  const allowed = records ? new Set(records.map((record) => record.id)) : null;
+  return Array.from(new Set(ids))
+    .filter((id) => (allowed ? allowed.has(id) : true))
+    .slice(0, 8);
 }
 
 /** 归一化设置：确保 desktop 字段始终完整。 */
@@ -290,7 +404,11 @@ function normalizeSettings(parsed: Partial<AppSettings>, themeOverride?: 'light'
   return {
     ...DEFAULT_SETTINGS,
     ...parsed,
-    theme: rawTheme === 'light' || rawTheme === 'dark' ? rawTheme : DEFAULT_SETTINGS.theme,
+    theme: rawTheme === 'light' || rawTheme === 'dark' || rawTheme === 'system' ? rawTheme : DEFAULT_SETTINGS.theme,
+    fontSize: (['small', 'normal', 'large', 'xlarge'] as FontSize[]).includes(parsed.fontSize as FontSize)
+      ? parsed.fontSize as FontSize
+      : DEFAULT_SETTINGS.fontSize,
+    exportFormat: parsed.exportFormat === 'txt' ? 'txt' : 'md',
     model: { ...DEFAULT_SETTINGS.model, ...(parsed.model ?? {}) },
     desktop: {
       dataDir: parsed.desktop?.dataDir ?? DEFAULT_DESKTOP.dataDir,
@@ -305,6 +423,8 @@ function normalizeSettings(parsed: Partial<AppSettings>, themeOverride?: 'light'
       outputSimplified: parsed.transcription?.outputSimplified
         ?? DEFAULT_SETTINGS.transcription!.outputSimplified,
     },
+    tasks: normalizeTasks(parsed.tasks),
+    favoriteIds: normalizeFavoriteIds(parsed.favoriteIds),
   };
 }
 

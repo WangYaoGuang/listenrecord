@@ -25,52 +25,100 @@ export class RecorderEngine {
   private rafId = 0;
   private levelCallback: ((level: number) => void) | null = null;
   private audioUrl: string | null = null;
-  /** PCM 旁路采集的 Float32 分块（供 whisper 转成 16 kHz s16 WAV） */
-  private pcmChunks: Float32Array[] = [];
+  /** PCM 旁路采集的 16-bit 分块（源采样率，供 whisper 转成 16 kHz s16 WAV） */
+  private pcmChunks: Int16Array[] = [];
   private pcmProcessor: ScriptProcessorNode | null = null;
   private pcmSink: GainNode | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private displaySourceNode: MediaStreamAudioSourceNode | null = null;
   private pcmEnabled = false;
   private sourceRate = 48000;
+  /** 会话代次：start 中途被 stop/cleanup/新 start 打断时，旧会话不得再提交资源。 */
+  private session = 0;
+  private lastLevelAt = 0;
 
   /** 申请麦克风权限并开始录音与音量采样；includeSystemAudio 为 true 时尝试混入系统声音 */
   async start(onLevel: (level: number) => void, includeSystemAudio = false): Promise<RecorderStartResult> {
     this.levelCallback = onLevel;
-    try {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        return { microphone: false, systemAudio: false, audioUrl: null };
+    this.pcmChunks = [];
+    this.pcmEnabled = false;
+    const session = (this.session += 1);
+    const failure: RecorderStartResult = { microphone: false, systemAudio: false, audioUrl: null };
+    if (!navigator.mediaDevices?.getUserMedia) return failure;
+
+    let stream: MediaStream | null = null;
+    let display: MediaStream | null = null;
+    let audioContext: AudioContext | null = null;
+    let source: MediaStreamAudioSourceNode | null = null;
+    let displaySource: MediaStreamAudioSourceNode | null = null;
+    let destination: MediaStreamAudioDestinationNode | null = null;
+    let analyser: AnalyserNode | null = null;
+    let processor: ScriptProcessorNode | null = null;
+    let sink: GainNode | null = null;
+    let recorder: MediaRecorder | null = null;
+
+    const abortLocal = async (): Promise<RecorderStartResult> => {
+      stream?.getTracks().forEach((track) => track.stop());
+      display?.getTracks().forEach((track) => track.stop());
+      try {
+        source?.disconnect();
+        displaySource?.disconnect();
+        processor?.disconnect();
+        sink?.disconnect();
+      } catch {
+        // 忽略清理阶段的异常
       }
-      const stream = await navigator.mediaDevices.getUserMedia({
+      if (audioContext && audioContext.state !== 'closed') {
+        try {
+          await audioContext.close();
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+      return failure;
+    };
+
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true },
       });
-      this.stream = stream;
+      if (session !== this.session) return abortLocal();
 
       // 音量可视化链路，同时准备麦克风与系统声音的混流
       const AudioContextClass = window.AudioContext ??
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.audioContext = new AudioContextClass();
-      const source = this.audioContext.createMediaStreamSource(stream);
-      this.sourceNode = source;
-      this.sourceRate = this.audioContext.sampleRate || 48000;
-      this.pcmChunks = [];
-      this.pcmEnabled = true;
+      audioContext = new AudioContextClass();
+      // getUserMedia 之后创建的 AudioContext 在部分浏览器可能仍是 suspended；不恢复时 PCM 旁路永远不会出数据。
+      if (audioContext.state === 'suspended') {
+        await audioContext.resume().catch(() => undefined);
+      }
+      if (session !== this.session) return abortLocal();
+
+      source = audioContext.createMediaStreamSource(stream);
+      this.sourceRate = audioContext.sampleRate || 48000;
 
       // PCM 旁路：ScriptProcessorNode 虽已 deprecated，但在 Chromium / WebKitGTK 均可用。
       // 经零增益节点接入 destination 只为驱动回调，不产生回放，也不改动 MediaRecorder 链路。
       try {
-        const processor = this.audioContext.createScriptProcessor(4096, 1, 1);
-        const sink = this.audioContext.createGain();
-        sink.gain.value = 0;
-        processor.onaudioprocess = (event) => {
-          if (!this.pcmEnabled) return;
+        const createdProcessor = audioContext.createScriptProcessor(4096, 1, 1);
+        const createdSink = audioContext.createGain();
+        createdSink.gain.value = 0;
+        createdProcessor.onaudioprocess = (event) => {
+          if (!this.pcmEnabled || session !== this.session) return;
+          // 旁路直接降为 Int16（源采样率），内存约为 Float32 的一半；WAV 阶段再降采样到 16 kHz。
           const channel = event.inputBuffer.getChannelData(0);
-          this.pcmChunks.push(new Float32Array(channel));
+          const pcm = new Int16Array(channel.length);
+          for (let i = 0; i < channel.length; i += 1) {
+            const sample = Math.max(-1, Math.min(1, channel[i]));
+            pcm[i] = Math.round(sample < 0 ? sample * 32768 : sample * 32767);
+          }
+          this.pcmChunks.push(pcm);
         };
-        source.connect(processor);
-        processor.connect(sink);
-        sink.connect(this.audioContext.destination);
-        this.pcmProcessor = processor;
-        this.pcmSink = sink;
+        source.connect(createdProcessor);
+        createdProcessor.connect(createdSink);
+        createdSink.connect(audioContext.destination);
+        processor = createdProcessor;
+        sink = createdSink;
       } catch (error) {
         console.warn('[ListenRecord] PCM 旁路采集不可用，将仅保留实时预览：', error);
       }
@@ -79,59 +127,107 @@ export class RecorderEngine {
       let systemAudioCaptured = false;
 
       if (includeSystemAudio && navigator.mediaDevices.getDisplayMedia) {
+        let capture: MediaStream | null = null;
         try {
-          const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-          this.displayStream = display;
-          const displayAudioTracks = display.getAudioTracks();
+          capture = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        } catch (error) {
+          console.warn('[ListenRecord] 系统声音捕获已取消或不可用，仅录制麦克风。', error);
+        }
+        if (capture) {
+          if (session !== this.session) {
+            capture.getTracks().forEach((track) => track.stop());
+            return abortLocal();
+          }
+          const displayAudioTracks = capture.getAudioTracks();
           if (displayAudioTracks.length > 0) {
-            const destination = this.audioContext.createMediaStreamDestination();
+            // 只保留音频轨并立即停掉视频轨，避免屏幕共享指示常亮与额外的编码开销。
+            capture.getVideoTracks().forEach((track) => track.stop());
+            display = new MediaStream(displayAudioTracks);
+            destination = audioContext.createMediaStreamDestination();
             source.connect(destination);
-            const displaySource = this.audioContext.createMediaStreamSource(new MediaStream(displayAudioTracks));
+            displaySource = audioContext.createMediaStreamSource(display);
             displaySource.connect(destination);
             recordingStream = destination.stream;
             systemAudioCaptured = true;
           } else {
-            display.getTracks().forEach((track) => track.stop());
-            this.displayStream = null;
+            capture.getTracks().forEach((track) => track.stop());
             console.warn('[ListenRecord] 共享屏幕未包含音频，仅录制麦克风。');
           }
-        } catch (error) {
-          console.warn('[ListenRecord] 系统声音捕获已取消或不可用，仅录制麦克风。', error);
         }
       }
 
-      this.analyser = this.audioContext.createAnalyser();
-      this.analyser.fftSize = 512;
-      source.connect(this.analyser);
-      this.sampleLevel();
+      // 音量分析覆盖麦克风与系统声音；PCM 旁路同样混入系统声音（原实现只采到麦克风，
+      // 浏览器端开启系统声音时终稿会漏掉系统声音）。
+      analyser = audioContext.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+      if (displaySource) {
+        displaySource.connect(analyser);
+        if (processor) displaySource.connect(processor);
+      }
 
-      // 录音链路
+      // 回放用 MediaRecorder 是可选能力；Linux WebKitGTK 等环境可能不支持它，
+      // 此时仍应保留麦克风权限、PCM 旁路与本地 whisper 转写，不能整套降级成演示模式。
+      try {
+        recorder = new MediaRecorder(recordingStream);
+        recorder.ondataavailable = (event: BlobEvent) => {
+          if (event.data.size > 0) this.chunks.push(event.data);
+        };
+      } catch (error) {
+        console.warn('[ListenRecord] MediaRecorder 不可用，跳过回放录音，仅保留 PCM 转写与波形：', error);
+        recorder = null;
+      }
+
+      // 所有异步步骤完成且会话仍有效，才一次性提交实例字段，避免旧 start 覆盖新会话。
+      if (session !== this.session) return abortLocal();
+      this.stream = stream;
+      this.displayStream = display;
+      this.audioContext = audioContext;
+      this.sourceNode = source;
+      this.displaySourceNode = displaySource;
+      this.pcmProcessor = processor;
+      this.pcmSink = sink;
+      this.analyser = analyser;
+      this.recorder = recorder;
       this.chunks = [];
-      this.recorder = new MediaRecorder(recordingStream);
-      this.recorder.ondataavailable = (event: BlobEvent) => {
-        if (event.data.size > 0) this.chunks.push(event.data);
-      };
-      this.recorder.start(250);
+      this.lastLevelAt = 0;
+      this.pcmEnabled = true;
+      this.sampleLevel();
+      if (recorder) {
+        try {
+          recorder.start(250);
+        } catch (error) {
+          console.warn('[ListenRecord] MediaRecorder 启动失败，跳过回放录音：', error);
+          recorder = null;
+          this.recorder = null;
+        }
+      }
       return { microphone: true, systemAudio: systemAudioCaptured, audioUrl: null };
     } catch (error) {
       console.warn('[ListenRecord] 麦克风不可用，已切换到演示模式。', error);
-      this.cleanup();
-      return { microphone: false, systemAudio: false, audioUrl: null };
+      const currentSession = session === this.session;
+      await abortLocal();
+      if (currentSession) this.cleanup();
+      return failure;
     }
   }
 
-  /** RAF 循环读取 RMS 音量，归一化到 0~1 */
+  /** RAF 循环读取 RMS 音量，归一化到 0~1（约 20 fps 刷新，降低整页重渲染开销） */
   private sampleLevel = (): void => {
     if (!this.analyser || !this.levelCallback) return;
-    const data = new Uint8Array(this.analyser.fftSize);
-    this.analyser.getByteTimeDomainData(data);
-    let sum = 0;
-    for (let i = 0; i < data.length; i += 1) {
-      const normalized = (data[i] - 128) / 128;
-      sum += normalized * normalized;
+    const now = performance.now();
+    if (now - this.lastLevelAt >= 50) {
+      this.lastLevelAt = now;
+      const data = new Uint8Array(this.analyser.fftSize);
+      this.analyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (let i = 0; i < data.length; i += 1) {
+        const normalized = (data[i] - 128) / 128;
+        sum += normalized * normalized;
+      }
+      const rms = Math.sqrt(sum / data.length);
+      this.levelCallback(Math.min(1, rms * 4));
     }
-    const rms = Math.sqrt(sum / data.length);
-    this.levelCallback(Math.min(1, rms * 4));
     this.rafId = window.requestAnimationFrame(this.sampleLevel);
   };
 
@@ -146,30 +242,40 @@ export class RecorderEngine {
   resume(): void {
     this.pcmEnabled = true;
     if (this.recorder?.state === 'paused') this.recorder.resume();
-    if (this.analyser) this.sampleLevel();
+    if (this.analyser) {
+      this.lastLevelAt = 0;
+      this.sampleLevel();
+    }
   }
 
   /** 停止录音，释放媒体流，生成本地回放 URL */
   async stop(): Promise<string | null> {
+    // 使仍在进行的 start 作废；它会在下一个 await 后自行回收局部资源。
+    this.session += 1;
     this.pcmEnabled = false;
     window.cancelAnimationFrame(this.rafId);
-    if (this.recorder && this.recorder.state !== 'inactive') {
+    const recorder = this.recorder;
+    if (recorder && recorder.state !== 'inactive') {
       await new Promise<void>((resolve) => {
-        if (!this.recorder) {
-          resolve();
-          return;
-        }
-        this.recorder.onstop = () => resolve();
-        this.recorder.stop();
+        recorder.onstop = () => resolve();
+        recorder.stop();
       });
       if (this.chunks.length > 0) {
         const blob = new Blob(this.chunks, { type: this.chunks[0].type || 'audio/webm' });
-        if (this.audioUrl) URL.revokeObjectURL(this.audioUrl);
+        this.releaseAudioUrl();
         this.audioUrl = URL.createObjectURL(blob);
       }
     }
     this.cleanup();
     return this.audioUrl;
+  }
+
+  /** 调用方不再需要回放时释放 Blob URL，避免每次录音的 Blob 被 URL 注册表长期持有。 */
+  releaseAudioUrl(): void {
+    if (this.audioUrl) {
+      URL.revokeObjectURL(this.audioUrl);
+      this.audioUrl = null;
+    }
   }
 
   /**
@@ -178,42 +284,74 @@ export class RecorderEngine {
    */
   getWavBytes(): Uint8Array | null {
     if (this.pcmChunks.length === 0) return null;
-    return this.pcmToWav(this.pcmChunks, this.sourceRate);
+    const wav = this.pcmToWav(this.pcmChunks, this.sourceRate);
+    // 编码后释放源 PCM，避免 IPC base64 编码期间同时驻留两份大缓冲。
+    this.pcmChunks = [];
+    return wav;
   }
 
   /**
-   * 盒式降采样（区间均值，抗混叠优于直接抽点）+ f32→s16 量化 + 44 字节 WAV 头。
+   * 盒式降采样（区间均值，抗混叠优于直接抽点）+ s16 WAV 头。
+   * 输入为源采样率的 Int16 分块；按全局索引跨块求均值，不额外复制整段 flat 数组。
    */
-  pcmToWav(chunks: Float32Array[], srcRate: number): Uint8Array {
+  pcmToWav(chunks: Int16Array[], srcRate: number): Uint8Array {
     const targetRate = 16000;
-    const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    let total = 0;
+    for (const chunk of chunks) total += chunk.length;
     if (total === 0 || srcRate <= 0) return encodePcmWav(new Int16Array(0), targetRate);
-
-    const flat = new Float32Array(total);
-    let cursor = 0;
-    for (const chunk of chunks) {
-      flat.set(chunk, cursor);
-      cursor += chunk.length;
-    }
 
     const ratio = srcRate / targetRate;
     const outputLength = Math.floor(total / ratio);
     const pcm = new Int16Array(outputLength);
-    for (let index = 0; index < outputLength; index += 1) {
-      const start = Math.floor(index * ratio);
-      const end = Math.min(Math.floor((index + 1) * ratio), total);
-      let sum = 0;
-      for (let cursorIndex = start; cursorIndex < end; cursorIndex += 1) {
-        sum += flat[cursorIndex];
+    if (outputLength > 0) {
+      if (Math.abs(ratio - 1) < 1e-9) {
+        let cursor = 0;
+        for (const chunk of chunks) {
+          pcm.set(chunk, cursor);
+          cursor += chunk.length;
+        }
+      } else {
+        let chunkIndex = 0;
+        let chunkOffset = 0;
+        let cursor = 0;
+        const next = (): number => {
+          while (chunkIndex < chunks.length && chunkOffset >= chunks[chunkIndex].length) {
+            chunkIndex += 1;
+            chunkOffset = 0;
+          }
+          if (chunkIndex >= chunks.length) return 0;
+          const value = chunks[chunkIndex][chunkOffset];
+          chunkOffset += 1;
+          return value;
+        };
+        for (let index = 0; index < outputLength; index += 1) {
+          const start = Math.floor(index * ratio);
+          const end = Math.min(Math.floor((index + 1) * ratio), total);
+          while (cursor < start) {
+            next();
+            cursor += 1;
+          }
+          let sum = 0;
+          let count = 0;
+          for (let position = start; position < end; position += 1) {
+            sum += next();
+            cursor += 1;
+            count += 1;
+          }
+          if (count > 0) {
+            pcm[index] = Math.max(-32768, Math.min(32767, Math.round(sum / count)));
+          }
+        }
       }
-      const average = end > start ? sum / (end - start) : 0;
-      pcm[index] = Math.max(-32768, Math.min(32767, Math.round(average * 32767)));
     }
     return encodePcmWav(pcm, targetRate);
   }
 
   /** 释放所有资源（PCM 块保留，供 stop 后 getWavBytes 读取） */
   cleanup(): void {
+    this.session += 1;
+    this.pcmEnabled = false;
+    window.cancelAnimationFrame(this.rafId);
     if (this.stream) {
       this.stream.getTracks().forEach((track) => track.stop());
       this.stream = null;
@@ -230,6 +368,10 @@ export class RecorderEngine {
       this.sourceNode.disconnect();
       this.sourceNode = null;
     }
+    if (this.displaySourceNode) {
+      this.displaySourceNode.disconnect();
+      this.displaySourceNode = null;
+    }
     if (this.pcmProcessor) {
       this.pcmProcessor.onaudioprocess = null;
       this.pcmProcessor.disconnect();
@@ -242,7 +384,7 @@ export class RecorderEngine {
     this.analyser = null;
     this.recorder = null;
     this.chunks = [];
-    window.cancelAnimationFrame(this.rafId);
+    this.levelCallback = null;
   }
 }
 

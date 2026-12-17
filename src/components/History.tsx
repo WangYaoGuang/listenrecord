@@ -10,25 +10,49 @@ interface HistoryProps {
   onStart: () => void;
 }
 
-type Filter = 'all' | 'live' | 'demo';
+type Filter = 'all' | 'live' | 'demo' | 'note';
+type SortMode = 'newest' | 'oldest' | 'longest' | 'shortest';
+
+const SORT_LABEL: Record<SortMode, string> = {
+  newest: '最新优先',
+  oldest: '最早优先',
+  longest: '时长最长',
+  shortest: '时长最短',
+};
 
 /** 历史记录：搜索、筛选、删除与详情入口 */
 export default function History({ records, onOpenDetail, onDelete, onStart }: HistoryProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
+  const [sort, setSort] = useState<SortMode>('newest');
+  const [tag, setTag] = useState<string>('all');
+
+  const allTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const record of records) for (const item of record.tags) set.add(item);
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'zh-CN')).slice(0, 20);
+  }, [records]);
 
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase();
     return records
       .filter((record) => (filter === 'all' ? true : record.source === filter))
+      .filter((record) => tag === 'all' || record.tags.includes(tag))
       .filter((record) =>
         !keyword ||
         `${record.title} ${record.tags.join(' ')} ${record.summary.join(' ')} ${record.segments.map((s) => s.text).join(' ')}`
           .toLowerCase()
           .includes(keyword),
       )
-      .sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt));
-  }, [records, query, filter]);
+      .sort((a, b) => {
+        switch (sort) {
+          case 'oldest': return +new Date(a.createdAt) - +new Date(b.createdAt);
+          case 'longest': return b.duration - a.duration;
+          case 'shortest': return a.duration - b.duration;
+          default: return +new Date(b.createdAt) - +new Date(a.createdAt);
+        }
+      });
+  }, [records, query, filter, tag, sort]);
 
   const handleDelete = (record: Recording) => {
     if (window.confirm(`确定删除「${record.title}」吗？删除后无法恢复。`)) onDelete(record.id);
@@ -62,6 +86,7 @@ export default function History({ records, onOpenDetail, onDelete, onStart }: Hi
               ['all', '全部'],
               ['live', '实时听记'],
               ['demo', '演示数据'],
+              ['note', '速记文本'],
             ] as Array<[Filter, string]>).map(([key, label]) => (
               <button
                 key={key}
@@ -76,6 +101,35 @@ export default function History({ records, onOpenDetail, onDelete, onStart }: Hi
               </button>
             ))}
           </div>
+        </div>
+        {/* FR-R16：标签筛选 + FR-R06：四种排序 */}
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+          <span className="text-[11px] text-slate-400">标签</span>
+          <button
+            onClick={() => setTag('all')}
+            className={`rounded-full px-2.5 py-1 text-[11px] transition ${tag === 'all' ? 'bg-brand-100 text-brand-700 dark:bg-brand-900/30 dark:text-brand-300' : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'}`}
+          >
+            全部
+          </button>
+          {allTags.map((item) => (
+            <button
+              key={item}
+              onClick={() => setTag(item)}
+              className={`rounded-full px-2.5 py-1 text-[11px] transition ${tag === item ? 'bg-brand-100 text-brand-700 dark:bg-brand-900/30 dark:text-brand-300' : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'}`}
+            >
+              {item}
+            </button>
+          ))}
+          <select
+            value={sort}
+            onChange={(event) => setSort(event.target.value as SortMode)}
+            className="ml-auto rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+            aria-label="排序方式"
+          >
+            {(Object.keys(SORT_LABEL) as SortMode[]).map((key) => (
+              <option key={key} value={key}>{SORT_LABEL[key]}</option>
+            ))}
+          </select>
         </div>
       </section>
 

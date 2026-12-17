@@ -3,7 +3,7 @@
  * 所有逻辑均在浏览器内同步完成，不上传任何文字。
  */
 import type { MindMapNode, Recording, SearchHit, TodoItem, TranscriptSegment } from '../types';
-import { uid } from './utils';
+import { sourceLabel, uid } from './utils';
 
 /** 中文常见停用词，用于关键词抽取与检索降噪 */
 const STOP_WORDS = new Set([
@@ -221,7 +221,7 @@ export function toMarkdown(record: Recording): string {
     '',
     `> 记录时间：${new Date(record.createdAt).toLocaleString('zh-CN')}  `,
     `> 时长：${Math.floor(record.duration / 60)} 分 ${Math.floor(record.duration % 60)} 秒  `,
-    `> 来源：${record.source === 'demo' ? '演示数据' : '本机实时听记'}`,
+    `> 来源：${sourceLabel(record.source)}`,
     '',
     '## AI 会议纪要',
     '',

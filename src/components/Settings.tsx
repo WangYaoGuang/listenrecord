@@ -29,12 +29,14 @@ import { open } from '@tauri-apps/plugin-dialog';
 import type {
   AppSettings,
   AudioDevice,
+  FontSize,
   Recording,
   WhisperDownloadProgress,
   WhisperModelStatus,
 } from '../types';
 import { desktop, exportAllData, isDesktop, onWhisperDownloadProgress } from '../lib/ipc';
-import { initializeDesktopStorage } from '../lib/storage';
+import { initializeDesktopStorage, isDesktopFileStorageActive } from '../lib/storage';
+import { whisperLanguage } from '../lib/utils';
 
 interface SettingsProps {
   settings: AppSettings;
@@ -64,7 +66,7 @@ export default function Settings({
   const [audioDevices, setAudioDevices] = useState<AudioDevice[]>([]);
   const [busy, setBusy] = useState(false);
   const [migrated, setMigrated] = useState(
-    () => localStorage.getItem('listenrecord.migrated.v1') === '1',
+    () => isDesktopFileStorageActive() || localStorage.getItem('listenrecord.migrated.v1') === '1',
   );
 
   // whisper 本地离线转写：模型状态、下载进度与转写测试结果
@@ -75,6 +77,10 @@ export default function Settings({
   const [whisperTest, setWhisperTest] = useState<{ ok: boolean; message: string } | null>(null);
   const unlistenProgressRef = useRef<(() => void) | null>(null);
   const lastModelRef = useRef(settings.model);
+  /** BUG-3：只接受当前正在下载的模型的进度事件，避免旧事件/切换模型串台 */
+  const activeDownloadRef = useRef<string | null>(null);
+  /** BUG-6：成功后短暂保留 100% 进度条，卸载时清理定时器 */
+  const progressClearTimerRef = useRef<number | null>(null);
 
   /** F11：外部 hydration 替换 settings.model 时，仅在用户未编辑草稿的情况下同步。 */
   useEffect(() => {
@@ -120,7 +126,7 @@ export default function Settings({
     // F12：空闲时降频，下载/加载/转写期间由事件与手动刷新驱动。
     const timer = window.setInterval(refresh, 4000);
     void onWhisperDownloadProgress((progress) => {
-      if (alive) setDownloadProgress(progress);
+      if (alive && progress.model === activeDownloadRef.current) setDownloadProgress(progress);
     }).then((unlisten) => {
       if (alive) unlistenProgressRef.current = unlisten;
       else unlisten();
@@ -128,6 +134,10 @@ export default function Settings({
     return () => {
       alive = false;
       window.clearInterval(timer);
+      if (progressClearTimerRef.current !== null) {
+        window.clearTimeout(progressClearTimerRef.current);
+        progressClearTimerRef.current = null;
+      }
       unlistenProgressRef.current?.();
       unlistenProgressRef.current = null;
     };
@@ -186,10 +196,15 @@ export default function Settings({
     showToast(theme === 'dark' ? '已切换到深色主题' : '已切换到浅色主题');
   };
 
+  const setFontSize = (fontSize: FontSize) => {
+    onUpdateSettings({ ...settings, fontSize });
+    showToast('字号已更新');
+  };
+
   const handleReset = () => {
-    if (!window.confirm('确定清空全部听记并恢复内置演示数据吗？此操作无法撤销。')) return;
+    if (!window.confirm('确定清空全部听记、任务与精选并恢复内置演示数据吗？此操作无法撤销。')) return;
     onResetData();
-    showToast('已恢复演示数据');
+    showToast('已恢复演示数据，个人任务与精选已清空');
   };
 
   /** 手动备份全部数据，浏览器端给出明确说明而非死按钮 */
@@ -199,8 +214,12 @@ export default function Settings({
       return;
     }
     setBusy(true);
-    const path = await exportAllData(records, settings, showToast);
-    setBusy(false);
+    let path: string | null = null;
+    try {
+      path = await exportAllData(records, settings, showToast);
+    } finally {
+      setBusy(false);
+    }
     if (path) showToast(`备份已保存到 ${path}`);
   };
 
@@ -208,8 +227,12 @@ export default function Settings({
   const handleMigration = async () => {
     if (!window.confirm('重新迁移会用当前浏览器数据覆盖已保存的 records.json / settings.json。\n\n若文件中有更新内容，请先备份。确认继续？')) return;
     setBusy(true);
-    const ok = await initializeDesktopStorage(showToast, true);
-    setBusy(false);
+    let ok = false;
+    try {
+      ok = await initializeDesktopStorage(showToast, true);
+    } finally {
+      setBusy(false);
+    }
     setMigrated(ok);
   };
 
@@ -235,8 +258,12 @@ export default function Settings({
       return;
     }
     setBusy(true);
-    const devices = await desktop.listAudioDevices(showToast);
-    setBusy(false);
+    let devices: AudioDevice[] | null = null;
+    try {
+      devices = await desktop.listAudioDevices(showToast);
+    } finally {
+      setBusy(false);
+    }
     setAudioDevices(devices ?? []);
     const found = (devices ?? []).filter((device) => device.isMonitor);
     showToast(found.length > 0
@@ -252,17 +279,36 @@ export default function Settings({
 
   /** 一键下载模型（curl 子进程），完成后自动加载 */
   const handleWhisperDownload = async () => {
+    const model = selectedModel;
+    activeDownloadRef.current = model;
     setWhisperBusy(true);
     setWhisperTest(null);
-    setDownloadProgress({ model: selectedModel, downloaded: 0, total: 0, percent: 0 });
-    const info = await desktop.whisperDownload(selectedModel, showToast);
-    if (info) {
-      showToast(`模型 ${info.name} 下载完成，正在加载…`);
-      const loaded = await desktop.whisperLoad(info.path, showToast);
-      if (loaded) showToast(`本地模型已就绪：${loaded.name}`);
+    if (progressClearTimerRef.current !== null) {
+      window.clearTimeout(progressClearTimerRef.current);
+      progressClearTimerRef.current = null;
     }
-    setWhisperBusy(false);
-    await refreshWhisperStatus();
+    setDownloadProgress({ model, downloaded: 0, total: 0, percent: 0 });
+    try {
+      const info = await desktop.whisperDownload(model, showToast);
+      if (info) {
+        // BUG-2/3：成功（含「文件已存在」快速路径）后显示 100% 片刻再清除，不再永久停留。
+        setDownloadProgress({ model, downloaded: info.sizeBytes, total: info.sizeBytes, percent: 100 });
+        progressClearTimerRef.current = window.setTimeout(() => {
+          setDownloadProgress(null);
+          progressClearTimerRef.current = null;
+        }, 1500);
+        showToast(`模型 ${info.name} 下载完成，正在加载…`);
+        const loaded = await desktop.whisperLoad(info.path, showToast);
+        if (loaded) showToast(`本地模型已就绪：${loaded.name}`);
+      } else {
+        // BUG-6：失败分支（callSafe 已 toast）立即清除进度，避免卡在中间值。
+        setDownloadProgress(null);
+      }
+    } finally {
+      activeDownloadRef.current = null;
+      setWhisperBusy(false);
+      await refreshWhisperStatus();
+    }
   };
 
   /** 加载模型（传 null 时走默认 base 路径） */
@@ -320,7 +366,7 @@ export default function Settings({
       setWhisperTest(null);
       const result = await desktop.whisperTranscribeFile(
         selected,
-        'zh',
+        whisperLanguage(settings.language),
         showToast,
         settings.transcription?.outputSimplified ?? true,
       );
@@ -390,10 +436,10 @@ export default function Settings({
   };
 
   const privacyItems = [
-    { icon: HardDrive, title: '录音与转写', desc: '桌面端音频采集结果写入本机数据目录；浏览器端仅留在内存。', tag: '留在本机' },
-    { icon: ScanFace, title: '说话人分离', desc: '发言轮次与标签在浏览器内处理，不上传声纹特征。', tag: '留在本机' },
+    { icon: HardDrive, title: '录音与转写', desc: '桌面端系统声音采集会写入本机数据目录，麦克风 PCM 与浏览器端录音仅留在内存。', tag: '留在本机' },
+    { icon: ScanFace, title: '说话人标记', desc: '说话人由你手动标记，不做声纹分离，也不上传任何声纹特征。', tag: '留在本机' },
     { icon: Database, title: '知识库检索', desc: '关键词与二元分词打分全部本地执行，问题不上传。', tag: '留在本机' },
-    { icon: Cpu, title: 'AI 纪要 / 待办 / 思维导图', desc: '使用本地规则引擎生成；当前版本不向外部发送文字。', tag: '本机生成' },
+    { icon: Cpu, title: 'AI 纪要 / 待办 / 思维导图', desc: '使用本地规则引擎生成；除你手动点击「测试连接」发送的 ping 外，不向外部发送文字。', tag: '本机生成' },
   ];
 
   return (
@@ -473,7 +519,12 @@ export default function Settings({
             <button onClick={handleBackup} disabled={busy} className="btn-outline !text-xs disabled:opacity-50">
               <Download size={15} /> 备份全部数据（JSON）
             </button>
-            <button onClick={handleMigration} disabled={busy} className="btn-outline !text-xs disabled:opacity-50">
+            <button
+              onClick={handleMigration}
+              disabled={busy || migrated}
+              title={migrated ? '已迁移到文件存储，无需重复迁移（重复迁移会用浏览器缓存覆盖文件）' : undefined}
+              className="btn-outline !text-xs disabled:opacity-50"
+            >
               <Database size={15} /> 重新检查数据迁移
             </button>
             <button
@@ -553,10 +604,10 @@ export default function Settings({
             <div className="mt-4 rounded-xl bg-slate-50 px-3 py-2.5 dark:bg-slate-800/50">
               <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
                 <span>下载 {downloadProgress.model}：{(downloadProgress.downloaded / 1048576).toFixed(1)} / {(downloadProgress.total / 1048576).toFixed(1)} MiB</span>
-                <span>{downloadProgress.percent.toFixed(1)}%</span>
+                <span>{Math.max(0, Math.min(100, downloadProgress.percent)).toFixed(1)}%</span>
               </div>
               <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
-                <div className="h-full rounded-full bg-brand-500 transition-[width]" style={{ width: `${downloadProgress.percent}%` }} />
+                <div className="h-full rounded-full bg-brand-500 transition-[width]" style={{ width: `${Math.max(0, Math.min(100, downloadProgress.percent))}%` }} />
               </div>
             </div>
           )}
@@ -605,7 +656,7 @@ export default function Settings({
             <div>
               <p className="text-xs font-medium text-slate-700 dark:text-slate-200">本地终稿输出简体</p>
               <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
-                默认开启：用简体提示词引导 + 内置映射表把繁体字形转为简体。关闭则保留模型原始输出（可能含繁体），用于原文对照。
+                默认开启：用内置繁简映射表把繁体字形转为简体（不发送提示词）。关闭则保留模型原始输出（可能含繁体），用于原文对照。
               </p>
             </div>
             <button onClick={toggleOutputSimplified} className="btn-outline !py-1.5 !text-xs">
@@ -625,8 +676,19 @@ export default function Settings({
           <Sun size={18} className="text-amber-500" />
           <h2 className="section-title">外观主题</h2>
         </div>
-        <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">浅色与深色主题真实生效，记忆你的选择。</p>
-        <div className="mt-4 grid grid-cols-2 gap-3 sm:max-w-md">
+        <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">跟随系统、浅色与深色主题真实生效，记忆你的选择。</p>
+        <div className="mt-4 grid grid-cols-3 gap-3 sm:max-w-md">
+          <button
+            onClick={() => onUpdateSettings({ ...settings, theme: 'system' })}
+            className={`flex items-center justify-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition ${
+              settings.theme === 'system'
+                ? 'border-brand-500 bg-brand-50 text-brand-700 dark:bg-brand-900/30 dark:text-brand-300'
+                : 'border-slate-200 text-slate-500 hover:border-brand-300 dark:border-slate-700'
+            }`}
+          >
+            <Monitor size={17} /> 跟随系统
+            {settings.theme === 'system' && <CheckCircle2 size={15} />}
+          </button>
           <button
             onClick={() => setTheme('light')}
             className={`flex items-center justify-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition ${
@@ -649,6 +711,49 @@ export default function Settings({
             <Moon size={17} /> 深色
             {settings.theme === 'dark' && <CheckCircle2 size={15} />}
           </button>
+        </div>
+
+        <h3 className="mt-6 text-sm font-semibold text-slate-700 dark:text-slate-200">字号（FR-G05）</h3>
+        <p className="mt-1 text-xs text-slate-400">全局缩放界面文字，选择后即时预览。</p>
+        <div className="mt-3 grid grid-cols-4 gap-2 sm:max-w-md">
+          {([['small', '小'], ['normal', '标准'], ['large', '大'], ['xlarge', '超大']] as Array<[FontSize, string]>).map(([key, label]) => (
+            <button
+              key={key}
+              onClick={() => setFontSize(key)}
+              className={`rounded-xl border px-3 py-2 text-xs font-medium transition ${
+                (settings.fontSize ?? 'normal') === key
+                  ? 'border-brand-400 bg-brand-50 text-brand-700 dark:bg-brand-900/30 dark:text-brand-300'
+                  : 'border-slate-200 text-slate-500 hover:border-brand-300 dark:border-slate-700'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <h3 className="mt-6 text-sm font-semibold text-slate-700 dark:text-slate-200">默认导出格式（FR-S05）</h3>
+        <div className="mt-3 flex gap-2">
+          {([['md', 'Markdown'], ['txt', '纯文本']] as const).map(([key, label]) => (
+            <button
+              key={key}
+              onClick={() => onUpdateSettings({ ...settings, exportFormat: key })}
+              className={`rounded-xl border px-4 py-2 text-xs font-medium transition ${
+                (settings.exportFormat ?? 'md') === key
+                  ? 'border-brand-400 bg-brand-50 text-brand-700 dark:bg-brand-900/30 dark:text-brand-300'
+                  : 'border-slate-200 text-slate-500 hover:border-brand-300 dark:border-slate-700'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <h3 className="mt-6 text-sm font-semibold text-slate-700 dark:text-slate-200">键盘快捷键（FR-S03）</h3>
+        <div className="mt-3 grid gap-2 text-xs text-slate-500 dark:text-slate-400 sm:grid-cols-2">
+          <span>开始速记 <kbd className="rounded border px-1.5 py-0.5 dark:border-slate-700">Ctrl+Alt+Shift+Q</kbd></span>
+          <span>麦克风录音 <kbd className="rounded border px-1.5 py-0.5 dark:border-slate-700">R</kbd></span>
+          <span>暂停/继续 <kbd className="rounded border px-1.5 py-0.5 dark:border-slate-700">P</kbd></span>
+          <span>停止保存 <kbd className="rounded border px-1.5 py-0.5 dark:border-slate-700">S</kbd></span>
         </div>
       </section>
 
@@ -771,7 +876,7 @@ export default function Settings({
             : '数据保存在当前浏览器的 localStorage 中，建议定期导出 Markdown 归档。'}
         </p>
         <button onClick={handleReset} className="btn mt-4 border border-rose-200 text-rose-600 hover:bg-rose-50 dark:border-rose-900 dark:hover:bg-rose-900/20">
-          <RotateCcw size={16} /> 清空数据并恢复演示数据
+          <RotateCcw size={16} /> 清空听记、任务并恢复演示数据
         </button>
         <span className="ml-3 text-xs text-slate-400"><Trash2 size={12} className="mr-1 inline" />此操作不可撤销</span>
       </section>
