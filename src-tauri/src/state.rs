@@ -20,6 +20,14 @@ pub struct AudioCaptureProcess {
     pub needs_wav_header: bool,
 }
 
+impl Drop for AudioCaptureProcess {
+    fn drop(&mut self) {
+        // 托盘退出、命令报错或应用状态被回收时，确保 parec/ffmpeg 子进程不会变成孤儿继续写盘。
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// 已加载的本地 whisper 模型上下文。
 ///
 /// `WhisperContext` 是 `Send` 但非 `Sync`，必须包进 `Mutex` 才能放进全局状态；
@@ -73,6 +81,10 @@ pub struct AppState {
     pub whisper: Mutex<WhisperState>,
     /// 仅用于串行化模型加载，**不是状态源**；避免两个并发 load 各自构造大上下文。
     pub whisper_load: Mutex<()>,
+    /// 串行化模型下载，避免两个下载任务同时写同一个 .part 文件。
+    pub whisper_download: Mutex<()>,
+    /// 串行化桌面数据迁移，避免并发迁移把 records/settings 写成不同批次。
+    pub storage_migration: Mutex<()>,
 }
 
 impl AppState {
@@ -83,6 +95,8 @@ impl AppState {
             audio_capture: Mutex::new(None),
             whisper: Mutex::new(WhisperState::Unloaded),
             whisper_load: Mutex::new(()),
+            whisper_download: Mutex::new(()),
+            storage_migration: Mutex::new(()),
         }
     }
 }

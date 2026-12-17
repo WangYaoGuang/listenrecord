@@ -132,7 +132,8 @@ pub fn stop_system_audio_capture(app: AppHandle) -> AppResult<String> {
                 .map(|meta| meta.len() > 44)
                 .unwrap_or(false);
             if valid {
-                Ok(capture.output_path)
+                // E0509：AudioCaptureProcess 实现了 Drop，不能整体移出字段；这里克隆路径字符串。
+                Ok(capture.output_path.clone())
             } else {
                 let _ = fs::remove_file(&capture.output_path);
                 Ok(String::new())
@@ -140,6 +141,52 @@ pub fn stop_system_audio_capture(app: AppHandle) -> AppResult<String> {
         }
         None => Ok(String::new()),
     }
+}
+
+/// 暂停系统声音采集：Linux 上向 parec/ffmpeg 发送 SIGSTOP，避免暂停期间继续写入导致时长错位。
+#[tauri::command]
+pub fn pause_system_audio_capture(app: AppHandle) -> AppResult<()> {
+    signal_capture(&app, 19)
+}
+
+/// 继续系统声音采集：Linux 上发送 SIGCONT。
+#[tauri::command]
+pub fn resume_system_audio_capture(app: AppHandle) -> AppResult<()> {
+    signal_capture(&app, 18)
+}
+
+#[cfg(target_os = "linux")]
+fn signal_capture(app: &AppHandle, signal: i32) -> AppResult<()> {
+    use std::io;
+    // SIGSTOP=19 / SIGCONT=18（Linux 各架构一致）。系统音频采集仅在 Linux 的 pactl/parec/ffmpeg 分支启用。
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let state = app.state::<AppState>();
+    let guard = state
+        .audio_capture
+        .lock()
+        .map_err(|_| AppError::Audio("音频采集状态暂时不可用".to_string()))?;
+    let Some(capture) = guard.as_ref() else {
+        return Ok(());
+    };
+    let pid = capture.child.id() as i32;
+    // SAFETY: pid 来自本项目持有的 Child 句柄；kill 只发送信号，不读写内存。
+    let result = unsafe { kill(pid, signal) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(AppError::Audio(format!(
+            "无法暂停/继续系统声音采集进程：{}",
+            io::Error::last_os_error()
+        )))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal_capture(_app: &AppHandle, _signal: i32) -> AppResult<()> {
+    // 非 Linux 平台 start_system_audio_capture 会在没有监听源时直接失败，正常流程不会走到这里。
+    Ok(())
 }
 
 /// 为 parec 裸 PCM 文件补写 44 字节标准 WAV 头（44.1 kHz / stereo / s16le）。
@@ -214,4 +261,40 @@ fn tool_available(tool: &str) -> bool {
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalize_wav_header_writes_pcm_stereo_fields() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "listenrecord-wav-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("创建临时目录失败");
+        let path = dir.join("system-test.wav");
+        {
+            let mut file = fs::File::create(&path).expect("创建 WAV 失败");
+            file.write_all(&[0u8; 44]).expect("写入占位头失败");
+            file.write_all(&[1u8; 8]).expect("写入 PCM 数据失败");
+        }
+        finalize_wav_header(path.to_str().expect("临时路径必须是 UTF-8"));
+        let bytes = fs::read(&path).expect("读取 WAV 失败");
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 36 + 8);
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(u16::from_le_bytes(bytes[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(bytes[22..24].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 44_100);
+        assert_eq!(u16::from_le_bytes(bytes[34..36].try_into().unwrap()), 16);
+        assert_eq!(&bytes[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 8);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

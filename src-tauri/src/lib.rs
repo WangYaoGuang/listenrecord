@@ -1,4 +1,4 @@
-//! 听记 ListenRecord 桌面端入口：插件注册、9 个 IPC 命令、托盘、单实例与窗口生命周期。
+//! 听记 ListenRecord 桌面端入口：插件注册、IPC 命令、托盘、单实例与窗口生命周期。
 
 pub mod commands;
 mod error;
@@ -7,10 +7,10 @@ pub mod whisper;
 
 use commands::{
     app_version, export_recording, get_app_data_dir, list_audio_devices,
-    migrate_from_localstorage, read_text_file, start_system_audio_capture,
-    stop_system_audio_capture, whisper_download_model, whisper_get_status, whisper_load_model,
-    whisper_transcribe_file, whisper_transcribe_pcm16, whisper_transcribe_wav,
-    whisper_unload_model, write_text_file,
+    migrate_from_localstorage, pause_system_audio_capture, read_text_file,
+    resume_system_audio_capture, start_system_audio_capture, stop_system_audio_capture,
+    whisper_download_model, whisper_get_status, whisper_load_model, whisper_transcribe_file,
+    whisper_transcribe_pcm16, whisper_transcribe_wav, whisper_unload_model, write_text_file,
 };
 use state::AppState;
 use tauri::menu::{Menu, MenuItem};
@@ -57,6 +57,8 @@ pub fn run() {
             list_audio_devices,
             start_system_audio_capture,
             stop_system_audio_capture,
+            pause_system_audio_capture,
+            resume_system_audio_capture,
             migrate_from_localstorage,
             // whisper-rs 本地离线转写（7 个新增命令；既有 9 个命令语义不变）
             whisper_get_status,
@@ -113,7 +115,11 @@ fn build_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     let _ = app.emit("navigate", "recorder");
                 }
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                // 退出前先回收系统声音采集子进程并按实际长度补 WAV 头，避免孤儿进程继续写盘。
+                let _ = stop_system_audio_capture(app.clone());
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

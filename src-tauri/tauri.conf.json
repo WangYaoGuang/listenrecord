@@ -41,7 +41,7 @@
     "longDescription": "边听边记：实时转写、说话人标记、本地规则生成纪要与待办、知识库检索。数据优先保存在本机，无统计 SDK。",
     "linux": {
       "deb": {
-        "depends": []
+        "depends": ["curl", "pulseaudio-utils"]
       }
     }
   }

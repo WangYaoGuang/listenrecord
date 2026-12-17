@@ -94,6 +94,11 @@ pub async fn whisper_load_model(app: AppHandle, path: Option<String>) -> AppResu
 pub async fn whisper_unload_model(app: AppHandle) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        // 与加载/转写共用同一把串行锁：加载进行中时等待其结束再卸载，避免「卸载后加载器又把模型写回 Ready」。
+        let _load_guard = state
+            .whisper_load
+            .lock()
+            .map_err(|_| AppError::Whisper("模型加载锁已被占用".to_string()))?;
         let mut guard = state
             .whisper
             .lock()
@@ -108,9 +113,15 @@ pub async fn whisper_unload_model(app: AppHandle) -> AppResult<()> {
 /// 下载模型（curl 子进程 + 进度事件）；加载由设置页显式调用。
 #[tauri::command]
 pub async fn whisper_download_model(app: AppHandle, model: String) -> AppResult<WhisperModelInfo> {
-    tauri::async_runtime::spawn_blocking(move || download_model(&app, &model))
-        .await
-        .map_err(|error| AppError::Whisper(format!("模型下载任务失败：{}", error)))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _download_guard = state.whisper_download.try_lock().map_err(|_| {
+            AppError::Whisper("已有模型下载任务正在进行中，请等待完成".to_string())
+        })?;
+        download_model(&app, &model)
+    })
+    .await
+    .map_err(|error| AppError::Whisper(format!("模型下载任务失败：{}", error)))?
 }
 
 /// 转写内存中的 WAV（前端 PCM 旁路生成的 16 kHz/mono/s16 WAV，base64 编码传入）。
@@ -141,13 +152,19 @@ pub async fn whisper_transcribe_file(
     path: String,
     language: Option<String>,
     output_simplified: Option<bool>,
+    remove_after: Option<bool>,
 ) -> AppResult<WhisperTranscription> {
     tauri::async_runtime::spawn_blocking(move || {
         let bytes = fs::read(&path).map_err(|error| {
             AppError::Whisper(format!("读取音频文件 {} 失败：{}", path, error))
         })?;
         let samples = wav_bytes_to_mono_f32(&bytes)?;
-        transcribe_with_samples(&app, samples, language, output_simplified.unwrap_or(true))
+        let result = transcribe_with_samples(&app, samples, language, output_simplified.unwrap_or(true))?;
+        if remove_after.unwrap_or(false) {
+            // 系统声音临时 WAV 在成功转写后默认删除，避免长期运行磁盘无限增长；失败时保留便于排查。
+            let _ = fs::remove_file(&path);
+        }
+        Ok(result)
     })
     .await
     .map_err(|error| AppError::Whisper(format!("转写任务失败：{}", error)))?
@@ -293,29 +310,20 @@ fn transcribe_with_samples(
         return Err(AppError::Whisper("音频为空，没有可转写的内容".to_string()));
     }
     let state = app.state::<AppState>();
+    // 统一锁序：whisper_load -> whisper。加载、卸载、转写和懒加载都先拿 whisper_load，
+    // 既保证推理串行，也消除「检查 Ready 后模型被并发卸载」导致转写失败的竞态窗口。
+    let _load_guard = state
+        .whisper_load
+        .lock()
+        .map_err(|_| AppError::Whisper("模型加载锁已被占用".to_string()))?;
     let already_ready = {
         let guard = state
             .whisper
             .lock()
             .map_err(|_| AppError::Whisper("whisper 状态锁已被占用".to_string()))?;
         matches!(*guard, WhisperState::Ready(_))
-    }; // 必须先释放锁：run_inference 内部会再次加锁（Mutex 不可重入）。
-    if already_ready {
-        return run_inference(app, &state, &samples, language, simplify);
-    }
-    // 先等待可能正在进行的加载，再决定是否需要自己加载；全程不持有 `whisper` 锁。
-    let _load_guard = state
-        .whisper_load
-        .lock()
-        .map_err(|_| AppError::Whisper("模型加载锁已被占用".to_string()))?;
-    let needs_load = {
-        let guard = state
-            .whisper
-            .lock()
-            .map_err(|_| AppError::Whisper("whisper 状态锁已被占用".to_string()))?;
-        !matches!(*guard, WhisperState::Ready(_))
-    }; // 必须先释放 whisper 锁：load_serialized 内部会再次加锁。
-    if needs_load {
+    };
+    if !already_ready {
         load_serialized(app, None)?;
     }
     run_inference(app, &state, &samples, language, simplify)

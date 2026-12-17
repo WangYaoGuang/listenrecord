@@ -9,7 +9,10 @@ pub mod storage;
 pub mod system;
 pub mod whisper;
 
-pub use audio::{list_audio_devices, start_system_audio_capture, stop_system_audio_capture};
+pub use audio::{
+    list_audio_devices, pause_system_audio_capture, resume_system_audio_capture,
+    start_system_audio_capture, stop_system_audio_capture,
+};
 pub use storage::{export_recording, migrate_from_localstorage, read_text_file, write_text_file};
 pub use system::{app_version, get_app_data_dir};
 pub use whisper::{

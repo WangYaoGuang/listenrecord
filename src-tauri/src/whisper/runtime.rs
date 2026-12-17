@@ -31,9 +31,6 @@ pub fn transcribe_samples(
     }
 
     let duration_ms = (samples.len() as u64 * 1000) / WHISPER_SAMPLE_RATE as u64;
-    let is_chinese = language
-        .map(|tag| tag.to_ascii_lowercase().starts_with("zh"))
-        .unwrap_or(false);
     let plans = plan_chunks(samples.len(), WHISPER_SAMPLE_RATE);
     if plans.is_empty() {
         return Err(AppError::Whisper("音频样本数非法，无法生成分片".to_string()));
@@ -66,7 +63,9 @@ pub fn transcribe_samples(
         language: language.unwrap_or("auto").to_string(),
         duration_ms,
         model: model_name.to_string(),
-        simplified: simplify && is_chinese,
+        // simplify=true 时每个片段都实际调用了 to_simplified（包括 language=None 的自动识别），
+        // 因此这里如实反映「已执行转换」，而不是只按显式 zh 标记。
+        simplified: simplify,
         chunk_count: total_chunks as u32,
         segmented,
     })

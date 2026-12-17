@@ -138,9 +138,11 @@ pub fn download(app: &AppHandle, name: &str) -> AppResult<WhisperModelInfo> {
     let target = model_path(&data_dir, spec);
     let partial = PathBuf::from(format!("{}.part", target.display()));
 
-    // 已存在且大小合理则直接复用，避免重复下载 141 MiB。
+    // BUG-2：已有完整模型时直接返回会导致前端停在初始 0/0；补发一次 100% 事件。
+    // 只接受不小于期望大小的文件：旧逻辑按 95% 放行，会把截断/损坏的模型当成完整文件。
     if let Ok(metadata) = fs::metadata(&target) {
-        if metadata.len() >= spec.expected_size * 95 / 100 {
+        if model_size_is_complete(metadata.len(), spec.expected_size) {
+            emit_progress(app, spec.name, metadata.len(), metadata.len());
             return Ok(WhisperModelInfo {
                 name: spec.name.to_string(),
                 path: target.to_string_lossy().to_string(),
@@ -148,6 +150,9 @@ pub fn download(app: &AppHandle, name: &str) -> AppResult<WhisperModelInfo> {
             });
         }
     }
+
+    // BUG-4：清掉上次中断留下的 .part，否则首次轮询会先读到旧字节造成进度回跳。
+    let _ = fs::remove_file(&partial);
 
     let total = probe_content_length(spec.url).unwrap_or(spec.expected_size);
     emit_progress(app, spec.name, 0, total);
@@ -159,7 +164,7 @@ pub fn download(app: &AppHandle, name: &str) -> AppResult<WhisperModelInfo> {
                 let size = fs::metadata(&partial)
                     .map(|metadata| metadata.len())
                     .unwrap_or(0);
-                if size < spec.expected_size * 95 / 100 {
+                if !model_size_is_complete(size, spec.expected_size) {
                     last_error = format!("下载文件只有 {} 字节，疑似不完整", size);
                     let _ = fs::remove_file(&partial);
                     continue;
@@ -193,25 +198,57 @@ pub fn download(app: &AppHandle, name: &str) -> AppResult<WhisperModelInfo> {
 }
 
 /// HEAD 请求读取 `Content-Length`，失败时回退硬编码表。
+///
+/// BUG-1/BUG-5：只解析**最后一个 HTTP 响应块**且只接受 2xx；绝不取重定向链的某个
+/// 302 的 Content-Length（实测 HF 302 带 `content-length: 1135`，最终 200 才是 147951465；
+/// 若最终响应是 chunked 无 Content-Length，旧实现 `.last()` 会误用 1135 → 秒到 100%）。
+/// 必须加 `--fail`：curl 默认即使 HTTP 404 也返回 0，实测 404 响应 `content-length: 15`
+/// 会被误当成模型大小 → 下载 15 字节即 100%。
 fn probe_content_length(url: &str) -> Option<u64> {
     let output = Command::new("curl")
-        .args(["-sS", "-I", "-L", "--max-time", "20", url])
+        .args(["-sS", "-I", "-L", "--fail", "--max-time", "20", url])
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    text.lines()
-        .filter_map(|line| {
-            let (key, value) = line.split_once(':')?;
+    parse_last_response_content_length(&text)
+}
+
+/// 纯函数：从 curl -I -L 输出中解析最终 2xx 响应的 Content-Length。
+fn parse_last_response_content_length(headers: &str) -> Option<u64> {
+    let mut final_status: Option<u16> = None;
+    let mut final_length: Option<u64> = None;
+
+    for line in headers.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.len() >= 5 && line[..5].eq_ignore_ascii_case("HTTP/") {
+            // 新的响应块开始：重置上一块的 Content-Length。
+            let status = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse::<u16>().ok());
+            final_status = status;
+            final_length = None;
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(':') {
             if key.trim().eq_ignore_ascii_case("content-length") {
-                value.trim().parse::<u64>().ok()
-            } else {
-                None
+                if let Ok(length) = value.trim().parse::<u64>() {
+                    final_length = Some(length);
+                }
             }
-        })
-        .last()
+        }
+    }
+
+    let is_success = final_status
+        .map(|status| (200..300).contains(&status))
+        .unwrap_or(false);
+    match (is_success, final_length) {
+        (true, Some(length)) if length > 0 => Some(length),
+        _ => None,
+    }
 }
 
 /// 启动 curl 子进程并轮询文件大小，推送进度事件。
@@ -265,18 +302,23 @@ fn run_curl(app: &AppHandle, url: &str, partial: &Path, name: &str, total: u64) 
                 emit_progress(app, name, downloaded, total);
                 thread::sleep(Duration::from_millis(300));
             }
-            Err(error) => return Err(format!("轮询下载进程失败：{}", error)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("轮询下载进程失败：{}", error));
+            }
         }
     }
 }
 
+/// 模型文件是否完整：允许与期望大小相等或更大（上游文件更新），但拒绝被截断的文件。
+fn model_size_is_complete(actual: u64, expected: u64) -> bool {
+    expected > 0 && actual >= expected
+}
+
 /// 推送一次下载进度事件；前端监听失败不影响下载本身。
 fn emit_progress(app: &AppHandle, name: &str, downloaded: u64, total: u64) {
-    let percent = if total > 0 {
-        (downloaded as f64 / total as f64 * 100.0).min(100.0)
-    } else {
-        0.0
-    };
+    let (downloaded, percent) = progress_values(downloaded, total);
     let _ = app.emit(
         "whisper://download-progress",
         DownloadProgress {
@@ -286,4 +328,71 @@ fn emit_progress(app: &AppHandle, name: &str, downloaded: u64, total: u64) {
             percent,
         },
     );
+}
+
+/// 纯函数：把 downloaded 夹到 [0,total]，percent 夹到 [0,100]，避免 UI 出现「200/141 MiB」。
+fn progress_values(downloaded: u64, total: u64) -> (u64, f64) {
+    if total == 0 {
+        return (downloaded, 0.0);
+    }
+    let clamped = downloaded.min(total);
+    let percent = (clamped as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
+    (clamped, percent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_parser_uses_final_200_not_redirect() {
+        let headers = "HTTP/2 302 \r\ncontent-length: 1135\r\nlocation: https://cdn\r\n\r\nHTTP/2 200 \r\ncontent-length: 147951465\r\n";
+        assert_eq!(parse_last_response_content_length(headers), Some(147_951_465));
+    }
+
+    #[test]
+    fn head_parser_rejects_404_and_chunked_final() {
+        let not_found = "HTTP/2 302 \r\ncontent-length: 1095\r\n\r\nHTTP/2 404 \r\ncontent-length: 15\r\n";
+        assert_eq!(parse_last_response_content_length(not_found), None);
+        let chunked = "HTTP/2 302 \r\ncontent-length: 1135\r\n\r\nHTTP/2 200 \r\ntransfer-encoding: chunked\r\n";
+        assert_eq!(parse_last_response_content_length(chunked), None);
+        assert_eq!(parse_last_response_content_length(""), None);
+    }
+
+    #[test]
+    fn progress_is_clamped_and_monotonic_values() {
+        assert_eq!(progress_values(0, 100), (0, 0.0));
+        assert_eq!(progress_values(50, 100), (50, 50.0));
+        // 旧 .part 残留或 HEAD 取错时 downloaded > total，不能再显示 200/100 MiB。
+        assert_eq!(progress_values(200, 100), (100, 100.0));
+        assert_eq!(progress_values(42, 0), (42, 0.0));
+    }
+
+    #[test]
+    fn simulates_download_event_sequence() {
+        // 模拟 147,951,465 B 模型按 0/25/50/75/100% 推进度，验证每帧 percent 正确且单调。
+        let total = 147_951_465u64;
+        let sequence = [0u64, total / 4, total / 2, total * 3 / 4, total];
+        let percents: Vec<f64> = sequence
+            .iter()
+            .map(|&downloaded| progress_values(downloaded, total).1)
+            .collect();
+        assert!((percents[0] - 0.0).abs() < 0.001);
+        assert!((percents[2] - 50.0).abs() < 0.001);
+        assert_eq!(percents[4], 100.0);
+        for pair in percents.windows(2) {
+            assert!(pair[1] >= pair[0], "进度百分比不得回退");
+        }
+    }
+
+    #[test]
+    fn truncated_model_is_rejected_even_above_95_percent() {
+        let expected = 147_951_465u64;
+        assert!(model_size_is_complete(expected, expected));
+        assert!(model_size_is_complete(expected + 1, expected));
+        // 旧实现 expected * 95 / 100 会误判 96% 的截断文件为完整。
+        assert!(!model_size_is_complete(expected * 96 / 100, expected));
+        assert!(!model_size_is_complete(0, expected));
+        assert!(!model_size_is_complete(100, 0));
+    }
 }

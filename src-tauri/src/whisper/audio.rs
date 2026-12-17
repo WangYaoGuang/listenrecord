@@ -29,6 +29,9 @@ pub fn wav_bytes_to_mono_f32(bytes: &[u8]) -> AppResult<Vec<f32>> {
     if spec.channels == 0 {
         return Err(AppError::Whisper("WAV 声道数非法：0".to_string()));
     }
+    if spec.sample_rate == 0 {
+        return Err(AppError::Whisper("WAV 采样率非法：0".to_string()));
+    }
 
     // hound 不会自动把 Int 样本转成 Float，必须按文件中的样本格式分别读取。
     let decoded: Result<Vec<f32>, _> = match spec.sample_format {
@@ -137,5 +140,23 @@ mod tests {
         let samples = wav_bytes_to_mono_f32(&bytes).expect("24-bit WAV 解码失败");
         assert!((samples[0] - 1.0).abs() < 1e-6, "24-bit 满刻度应归一到 1.0");
         assert_eq!(samples[1], -1.0);
+    }
+
+    #[test]
+    fn wav_with_zero_sample_rate_is_rejected() {
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 0,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = WavWriter::new(&mut cursor, spec).expect("创建 WAV writer 失败");
+            writer.write_sample(0i16).expect("写入样本失败");
+            let _ = writer.finalize();
+        }
+        let error = wav_bytes_to_mono_f32(&cursor.into_inner()).expect_err("采样率 0 应报错");
+        assert!(error.to_string().contains("采样率非法"));
     }
 }
